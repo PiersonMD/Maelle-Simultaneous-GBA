@@ -246,6 +246,7 @@ private:
     uint32_t matrixQueue = 0;
 
     static const uint8_t paramCounts[0x100];
+    friend struct CommandInfo;
 
     // The execution state, and the FIFO's copy that's kept when there's a worker
     MatrixState mtx, fifoMtx;

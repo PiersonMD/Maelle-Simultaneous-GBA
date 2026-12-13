@@ -69,6 +69,25 @@ const uint8_t Gpu3D::paramCounts[] = {
     3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x70-0x7F
 };
 
+// What the batch loop needs to know about each command, in one byte so it's a single load per command: the FIFO
+// entries it takes (commands without parameters still take one), whether it goes straight to the worker's queue, and
+// whether the FIFO keeps a copy of its parameter
+// The loop that adds entries has its own byte per command: its parameter count, and whether its entries are tracked
+enum { INFO_ENTRIES = 0x3F, INFO_WORKER = BIT(6), INFO_ATTR = BIT(7), QUEUE_PARAMS = 0x3F, QUEUE_TRACKED = BIT(6) };
+static const struct CommandInfo {
+    uint8_t info[0x100];
+    uint8_t queue[0x100];
+    CommandInfo() {
+        for (int i = 0; i < 0x100; i++) {
+            info[i] = std::max<int>(Gpu3D::paramCounts[i], 1);
+            if (i >= 0x20 && i < 0x50) info[i] |= INFO_WORKER;
+            if (i == 0x29 || i == 0x40) info[i] |= INFO_ATTR; // POLYGON_ATTR, BEGIN_VTXS
+            queue[i] = Gpu3D::paramCounts[i];
+            if (i >= 0x11 && (i <= 0x12 || i >= 0x70)) queue[i] |= QUEUE_TRACKED; // Matrix stack and test commands
+        }
+    }
+} commandInfo;
+
 Gpu3D::~Gpu3D() {
     // Finish any commands on the worker before cleaning it up
     stopWorker();
@@ -670,26 +689,32 @@ void Gpu3D::runCommands() {
 
     // With a worker, the queue's end is kept locally too, since stores to the queue could otherwise be any member
     uint32_t *words = queue, end = batchRoom();
-    bool halted = (state == GX_HALTED);
+    bool halted = (state == GX_HALTED), threaded = (worker != nullptr);
 
-    while (cycles < GPU3D_BATCH) {
-        // Fetch the next geometry command; commands without parameters still take up an entry
-        Entry entry = entries[head];
-        int count = std::max<int>(paramCounts[entry.command], 1);
-
-        if (worker && entry.command >= 0x20 && entry.command < 0x50) {
+    // Fetch the first geometry command; the batch only starts once it has all its parameters
+    // Commands are masked when looked up, since the slot after the last entry is read before checking for an empty FIFO,
+    // and slots that were never written hold whatever was in memory; an empty FIFO still ends the batch, since every
+    // command takes at least one entry
+    Entry entry = entries[head];
+    uint32_t info = commandInfo.info[entry.command & 0xFF];
+    while (true) {
+        uint32_t count = info & INFO_ENTRIES;
+        if (threaded && (info & INFO_WORKER)) {
             // Most commands don't involve the FIFO's state, so they go straight from the FIFO to the worker's queue
             // Each cache block is claimed instead of being read from memory, since everything in it is new
             uint32_t index = end & (QUEUE_SIZE - 1);
             if (!(index & 7)) claimBlock(&words[index]);
             words[index] = entry.command | (count << 8);
-            for (int i = 0; i < count; i++) {
+            index = (end + 1) & (QUEUE_SIZE - 1);
+            if (!(index & 7)) claimBlock(&words[index]);
+            words[index] = entry.param;
+            for (uint32_t i = 1; i < count; i++) {
                 index = (end + 1 + i) & (QUEUE_SIZE - 1);
                 if (!(index & 7)) claimBlock(&words[index]);
                 words[index] = entries[(head + i) & mask].param;
             }
             end += count + 1;
-            trackAttr(entry.command, entry.param);
+            if (info & INFO_ATTR) trackAttr(entry.command, entry.param);
         }
         else {
             queueEnd = end;
@@ -706,10 +731,13 @@ void Gpu3D::runCommands() {
         pipe = 4 - ((pipe + count) & 1);
         if (pipe > size) pipe = size;
 
-        // End a batch early if the engine halted or there aren't enough parameters
+        // End a batch early if the engine halted or there aren't enough parameters, which includes an empty FIFO,
+        // since every command takes at least one entry
         cycles += 2;
-        if (halted || size == 0 || size < paramCounts[entries[head].command])
-            break;
+        if (cycles >= GPU3D_BATCH || halted) break;
+        entry = entries[head];
+        info = commandInfo.info[entry.command & 0xFF];
+        if (size < (info & INFO_ENTRIES)) break;
     }
     fifo.head = head;
     fifo.count = size;
@@ -1865,47 +1893,53 @@ void Gpu3D::queueGxFifo(const uint8_t *data, int count) {
     // Add entries for little-endian words written to GXFIFO, without updating the FIFO status; there must be room for them
     // The FIFO's state is kept in local variables, since otherwise it's read again after every store
     Entry *entries = fifo.entries;
-    size_t mask = fifo.mask, tail = fifo.head + fifo.count, size = fifo.count;
-    uint32_t pipe = pipeSize, packed = gxFifo;
-    uint8_t received = gxFifoCount;
+    size_t mask = fifo.mask, start = fifo.head + fifo.count, tail = start;
+    uint32_t packed = gxFifo, received = gxFifoCount;
 
-    auto add = [&](uint8_t command, uint32_t param) __attribute__((always_inline)) {
-        // Data moves directly into the pipe if the FIFO is empty and the pipe isn't full
-        if (size == pipe && pipe < 4) {
-            pipe++;
-            gxStat |= BIT(27); // Commands executing
-        }
+    auto add = [&](uint32_t command, uint32_t param, uint32_t info) __attribute__((always_inline)) {
         entries[tail++ & mask] = Entry(command, param);
-        size++;
-        if (command >= 0x11 && (command <= 0x12 || command >= 0x70)) trackEntry(command);
+        if (info & QUEUE_TRACKED) trackEntry(command);
     };
 
-    for (int i = 0; i < count; i++) {
-        uint32_t value = readLsb<uint32_t>(&data[i * 4]);
+    int i = 0;
+    while (i < count) {
         if (packed == 0) {
-            // Read new packed commands
-            packed = value;
+            // Read new packed commands, skipping words of 0, which have none
+            // This loop is kept from being unrolled, which the compiler does to small loops for PowerPC; it would then
+            // set up the unrolled loop after nearly every command, even though words of 0 are rare
+            #pragma GCC unroll 1
+            do packed = readLsb<uint32_t>(&data[i++ * 4]); while (packed == 0 && i < count);
         }
         else {
             // Add a command parameter
-            add(packed, value);
+            uint32_t command = packed & 0xFF, info = commandInfo.queue[command];
+            add(command, readLsb<uint32_t>(&data[i++ * 4]), info);
 
             // Move to the next command once all parameters have been sent
-            if (++received == paramCounts[packed & 0xFF]) {
+            if (++received == (info & QUEUE_PARAMS)) {
                 packed >>= 8;
                 received = 0;
             }
         }
 
         // Add entries for commands with no parameters
-        while (packed != 0 && paramCounts[packed & 0xFF] == 0) {
-            add(packed, 0);
+        while (packed != 0) {
+            uint32_t command = packed & 0xFF, info = commandInfo.queue[command];
+            if (info & QUEUE_PARAMS) break;
+            add(command, 0, info);
             packed >>= 8;
         }
     }
 
-    fifo.count = size;
-    pipeSize = pipe;
+    // Data moves directly into the pipe if the FIFO is empty and the pipe isn't full; this is only possible from the
+    // start, since the FIFO stays empty past the pipe for as long as entries go into the pipe, so the pipe is filled
+    // from the new entries at the end
+    size_t added = tail - start, size = fifo.count;
+    if (added && size == pipeSize && pipeSize < 4) {
+        pipeSize = std::min<size_t>(size + added, 4);
+        gxStat |= BIT(27); // Commands executing
+    }
+    fifo.count = size + added;
     gxFifo = packed;
     gxFifoCount = received;
 }
