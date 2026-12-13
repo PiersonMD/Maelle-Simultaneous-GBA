@@ -20,6 +20,19 @@
 
 #include "../core.h"
 
+static void copyClaimed(uint8_t *dst, const uint8_t *src, uint32_t size) {
+    // Copy to memory a cache block at a time, claiming each whole block of the destination first, since the Wii U's CPU
+    // otherwise reads a block from memory for a store that misses the cache, only for it to be overwritten
+    uint32_t head = std::min<uint32_t>(size, (32 - ((uintptr_t)dst & 31)) & 31);
+    memcpy(dst, src, head);
+    dst += head, src += head, size -= head;
+    for (; size >= 32; size -= 32, dst += 32, src += 32) {
+        claimBlock(dst);
+        memcpy(dst, src, 32);
+    }
+    memcpy(dst, src, size);
+}
+
 void Dma::saveState(FILE *file) {
     // Write state data to the file
     fwrite(srcAddrs, 4, sizeof(srcAddrs) / 4, file);
@@ -102,7 +115,7 @@ void Dma::transfer(int channel) {
                 const uint8_t *src = core->memory.getReadPtr(cpu, srcAddrs[channel], false);
                 uint8_t *dst = core->memory.getWritePtr(cpu, dstAddrs[channel], false);
                 if (run > 1 && src && dst && (src + run * 4 <= dst || dst + run * 4 <= src)) {
-                    memcpy(dst, src, run * 4);
+                    copyClaimed(dst, src, run * 4);
                     srcAddrs[channel] += run * 4;
                     dstAddrs[channel] += run * 4;
                     i += run - 1;
