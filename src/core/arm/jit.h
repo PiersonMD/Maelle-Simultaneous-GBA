@@ -117,6 +117,11 @@ struct JitBlock {
     int linkedPos = -1; // Position in the list of blocks with linked jumps, or -1 if it's not there
     uint8_t afterFetch = 0; // Offset in the code past a check that the code cache holds only the first line, or 0
     bool hle = false; // Whether its only instruction stands for a whole routine, see hle_math.cpp
+    // Whether its only instruction is one that keeps being patched, see notePatch, which its code reads each time and
+    // runs as whichever of the values here it is, so writes there don't drop it
+    bool guard = false;
+    uint32_t variants[2] = {};
+    int variantCount = 0;
     bool exact = false; // Whether it checks whether to stop after every instruction, even with fast timing
     bool retired = false; // Whether it was dropped and waits to be deleted
     int chunk = -1, chunkPos = -1; // The chunk of the codegen area its code is in, and its place in that chunk's list
@@ -284,7 +289,7 @@ private:
     int tableIndex(uint8_t *host);
     int pageIndex(uint8_t *host);
     uint8_t *pageHost(int page);
-    JitBlock *compile(uint32_t address, bool thumb, uint8_t *host, int index);
+    JitBlock *compile(uint32_t address, bool thumb, uint8_t *host, int index, uint32_t guardPrev = 0);
     void retire(JitBlock *block);
     void emptyGraveyard();
     void joinChunk(JitBlock *block);
@@ -301,6 +306,8 @@ private:
     void protect(int page);
     void execute(JitBlock *block, const uint32_t *limit);
     int interleave(const uint32_t *limit);
+    int runTasks();
+    bool guardMatches(const JitBlock *block);
     static int interleaveCall(Jit *jit, const uint32_t *limit);
     bool pollsGxStat(JitBlock *block, size_t index);
     bool pollsAround(uint32_t address, uint32_t load, uint32_t branch, uint32_t &test2, uint32_t &branch2);

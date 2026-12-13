@@ -145,7 +145,13 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
             // Blocks leave the global cycles at the start of their last instruction, so catch up after
             Jit &jit = _arm7 ? core.jit7 : core.jit;
             if ((!_arm7 || shift) && jit.enabled) {
-                if (jit.run(&noLimit)) {
+                if (jit.run(_arm7 ? &noLimit : &core.singleLimit)) {
+                    // Tasks run by compiled code can stop the run loop, with the cycles as they'd be after tasks
+                    if (core.leaveRun) {
+                        core.leaveRun = false;
+                        EP_ADD(_arm7 ? EP_ARM7 : EP_ARM9, cpu);
+                        return;
+                    }
                     core.globalCycles = arm.cycles;
                     continue;
                 }

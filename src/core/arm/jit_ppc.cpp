@@ -448,6 +448,9 @@ void Jit::emitStubs(PpcEmitter &e) {
     e.addi(1, 1, 16);
     e.cmpwi(3, 0);
     e.beq(codeExit);
+    e.cmpwi(3, 2); // Go on through the dispatcher, from the program counter in memory, see Jit::runTasks
+    uint32_t *toDispatch = e.here();
+    e.beq(nullptr);
     e.blr();
 
     // After an instruction, with its cycles in r3: add them, doubled for the half-speed ARM7 and halved for the DSi's
@@ -549,6 +552,7 @@ void Jit::emitStubs(PpcEmitter &e) {
     // Dispatch: find the next block in the cache from the program counter and jump to it
     // On a miss, exit with the state as it is, which matches the top of the run loop
     codeDispatch = e.here();
+    e.patchBc(toDispatch);
     e.lwz(3, offCpsr, R_ARM);
     e.lwz(4, offPc, R_ARM);
     e.rlwimi(4, 3, 27, 31, 31); // Cache key: the program counter with the THUMB bit
@@ -2698,7 +2702,7 @@ void *Jit::generate(JitBlock *block) {
     if (!codeArea) return nullptr;
 
     // Make sure there's room for the block, starting over if the area is full
-    size_t maxSize = block->instrs.size() * MAX_INSTR_WORDS * 4 + 16 + FETCH_SIZE;
+    size_t maxSize = block->instrs.size() * MAX_INSTR_WORDS * 4 * (block->guard ? 2 : 1) + (block->guard ? 128 : 16) + FETCH_SIZE;
     if (!reserve(maxSize)) return nullptr;
     // The codegen area can only be touched from its core; blocks use the portable executor otherwise
     JS_START(writableStart);
@@ -2735,10 +2739,52 @@ void *Jit::generate(JitBlock *block) {
 
     emitPollSkip(e, block, 0);
 
+    // An instruction that keeps being patched reads what's there and runs it as the value it is, or leaves it to the
+    // run loop to compile again, the way a block missing from the cache does, before anything has run
+    if (block->guard) {
+        JitInstr original = block->instrs[0];
+        std::vector<uint32_t*> misses;
+        // Only with the ARM9 running alone, which has no limit but the next task; with the ARM7 too, the run loop's
+        // interpreter runs the instruction, which it times its own way between the two
+        e.lwz(4, 0, R_LIMIT);
+        e.cmpwi(4, -1);
+        misses.push_back(e.here());
+        e.bne(nullptr);
+        block->entries.push_back((uint8_t*)e.here() - codePtr);
+        block->entriesBehind.push_back(0);
+        block->entriesCycles.push_back(0);
+        for (int v = 0; v < block->variantCount && ok; v++) {
+            uint32_t op = block->variants[v];
+            e.loadConst(4, addrReadMap + (block->address >> 12) * 4);
+            e.lwz(4, 0, 4);
+            e.cmpwi(4, 0);
+            misses.push_back(e.here());
+            e.beq(nullptr);
+            e.li(5, block->address & 0xFFF);
+            e.lwbrx(4, 4, 5);
+            e.loadConst(5, op);
+            e.cmpw(4, 5);
+            uint32_t *other = e.here();
+            e.bne(nullptr);
+            block->instrs[0].opcode = op;
+            block->instrs[0].arm = Interpreter::armInstrs[((op >> 16) & 0xFF0) | ((op >> 4) & 0xF)];
+            findLiveFlags(block);
+            runCycles = 0;
+            pcBehind = 0;
+            e.loadConst(R_PC, pc);
+            emitInstr(e, block, 0, pc, ok);
+            e.b(codeDispatch);
+            e.patchBc(other);
+        }
+        block->instrs[0] = original;
+        for (size_t i = 0; i < misses.size(); i++) e.patchBc(misses[i]);
+        e.b(codeDispatchMiss);
+    }
+
     // Set the program counter register at the start, then step it as instructions need it
     // Record where each instruction starts after stepping, so other blocks can jump into the middle
-    e.loadConst(R_PC, pc);
-    for (size_t i = 0; i < block->instrs.size() && ok; i++, pc += step) {
+    if (!block->guard) e.loadConst(R_PC, pc);
+    for (size_t i = 0; i < block->instrs.size() && ok && !block->guard; i++, pc += step) {
         if (i > 0) pcBehind += step;
         block->entries.push_back((uint8_t*)e.here() - codePtr);
         block->entriesBehind.push_back(pcBehind);

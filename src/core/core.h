@@ -263,6 +263,11 @@ public:
     // Compiled ARM7 code stops before reaching this, which is just before the ARM9 is due
     uint32_t arm7Limit = 0;
 
+    // The ARM9 running alone has no limit but the next task, which compiled code runs itself when it can, see
+    // Jit::interleave; it says to leave the run loop here when one of those tasks stopped it
+    const uint32_t singleLimit = 0xFFFFFFFF;
+    bool leaveRun = false;
+
     Core(std::string ndsRom = "", std::string gbaRom = "", int id = 0, int ndsRomFd = -1, int gbaRomFd = -1,
         int ndsSaveFd = -1, int gbaSaveFd = -1, int ndsStateFd = -1, int gbaStateFd = -1, int ndsCheatFd = -1);
     void saveState(FILE *file);

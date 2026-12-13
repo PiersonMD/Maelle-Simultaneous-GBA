@@ -284,7 +284,7 @@ bool Jit::endsBlock(uint32_t op, bool thumb) {
     return false;
 }
 
-JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index) {
+JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index, uint32_t guardPrev) {
     JS_START(newStart);
     JitBlock *block = new JitBlock();
     JS_ADD(JS_NEW, newStart);
@@ -297,16 +297,19 @@ JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index) {
     block->exact = arm7 ? address < 0x10000 : uintptr_t(host - core->memory.ndsBios9) < 0x8000;
 
     // Look for a routine that can run natively, see hle_math.cpp; a loop's can start in the middle of another block
-    int hle = (!arm7 && !thumb && codeFast && !testing && (address >> 24) == 0x02) ? HleMath::find(core, address) : -1;
+    int page = pageIndex(host);
+    uint32_t step = thumb ? 2 : 4;
+    const JitPage *patched = (page >= 0 && pages[page].patched) ? &pages[page] : nullptr;
+    block->guard = patched && isPatched(*patched, host, step);
+    int hle = (!arm7 && !thumb && codeFast && !testing && !block->guard && (address >> 24) == 0x02) ?
+        HleMath::find(core, address) : -1;
 
     // If this starts in the middle of a block with generated code, reuse that block's code from there
     // Its instructions are the same, so only a small entry point is needed instead of another copy
-    int page = pageIndex(host);
-    uint32_t step = thumb ? 2 : 4;
     JS_START(reuseStart);
-    for (size_t i = 0; page >= 0 && hle < 0 && i < pages[page].blocks.size(); i++) {
+    for (size_t i = 0; page >= 0 && hle < 0 && !block->guard && i < pages[page].blocks.size(); i++) {
         JitBlock *other = pages[page].blocks[i];
-        if (other->hle || other->thumb != thumb || !other->code || host <= other->start || host >= other->end) continue;
+        if (other->hle || other->guard || other->thumb != thumb || !other->code || host <= other->start || host >= other->end) continue;
         size_t skip = (host - other->start) / step;
         if ((host - other->start) % step || other->address + skip * step != address) continue;
         if (void *code = generateEntry(block, other, skip)) {
@@ -329,7 +332,6 @@ JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index) {
     uint8_t *ptr = host;
     JitInstr decoded[MAX_INSTRS];
     int count = 0;
-    const JitPage *patched = (page >= 0 && pages[page].patched) ? &pages[page] : nullptr;
 
     // A routine that can run natively is a single instruction, covering all its code so writes there still reach the block
     if (hle >= 0) {
@@ -339,8 +341,8 @@ JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index) {
         ptr = pageEnd = host + HleMath::size(hle);
     }
     while (!block->code && ptr < pageEnd && count < MAX_INSTRS) {
-        // The block ends before an instruction that keeps being patched, which the interpreter runs instead
-        if (patched && count > 0 && isPatched(*patched, ptr, step)) break;
+        // The block ends before an instruction that keeps being patched, which gets a block of its own
+        if (patched && count > 0 && (block->guard || isPatched(*patched, ptr, step))) break;
         JitInstr &instr = decoded[count++];
         if (thumb) {
             instr.opcode = readLsb<uint16_t>(ptr);
@@ -357,6 +359,12 @@ JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index) {
     if (!block->code) {
         block->instrs.assign(decoded, decoded + count);
         block->end = ptr;
+    }
+    if (block->guard) {
+        // Its code goes by the value there now and the one before it
+        block->variants[0] = decoded[0].opcode;
+        block->variantCount = 1;
+        if (guardPrev && guardPrev != decoded[0].opcode) block->variants[block->variantCount++] = guardPrev;
     }
     JS_ADD(JS_DECODE, decodeStart);
 
@@ -380,7 +388,7 @@ JitBlock *Jit::compile(uint32_t address, bool thumb, uint8_t *host, int index) {
         else {
             p.blocks.push_back(block);
         }
-        for (uint8_t *i = block->start; i < block->end; i += 2) {
+        for (uint8_t *i = block->start; i < block->end && !block->guard; i += 2) {
             uint8_t &count = p.covered[(uintptr_t(i) & 0xFFF) >> 1];
             if (count == 0xFF) p.saturated = true;
             else count++;
@@ -419,7 +427,7 @@ void Jit::retire(JitBlock *block) {
             memset(p.covered, 0, sizeof(p.covered));
             p.saturated = false;
             for (size_t i = 0; i < blocks.size(); i++) {
-                for (uint8_t *j = blocks[i]->start; j < blocks[i]->end; j += 2) {
+                for (uint8_t *j = blocks[i]->start; j < blocks[i]->end && !blocks[i]->guard; j += 2) {
                     uint8_t &count = p.covered[(uintptr_t(j) & 0xFFF) >> 1];
                     if (count == 0xFF) p.saturated = true;
                     else count++;
@@ -427,7 +435,7 @@ void Jit::retire(JitBlock *block) {
             }
         }
         else {
-            for (uint8_t *j = block->start; j < block->end; j += 2)
+            for (uint8_t *j = block->start; j < block->end && !block->guard; j += 2)
                 p.covered[(uintptr_t(j) & 0xFFF) >> 1]--;
         }
         if (blocks.empty()) codePages--;
@@ -694,6 +702,14 @@ bool Jit::isPatched(const JitPage &p, uint8_t *host, int size) {
     return false;
 }
 
+bool Jit::guardMatches(const JitBlock *block) {
+    // Check if a patched instruction's block has the value there now
+    uint32_t op = readLsb<uint32_t>(block->start);
+    for (int i = 0; i < block->variantCount; i++)
+        if (block->variants[i] == op) return true;
+    return false;
+}
+
 bool Jit::run(const uint32_t *limit) {
     // Leave code in a page that can't be compiled to the interpreter straight away, since this is called for every
     // instruction there; the DSi's launcher runs ARM7 code from NWRAM while starting a title
@@ -752,10 +768,24 @@ bool Jit::run(const uint32_t *limit) {
     // If generated code is close to filling its area, empty the chunk of it with the fewest blocks to make room, or
     // start over if that didn't work
     JitBlock *block = table[index];
+    uint32_t guardPrev = 0;
+    // Only the ARM9 running alone runs them, see generate, at its own speed and cost; otherwise the run loop's
+    // interpreter does, as it times them, between the two CPUs or with an odd half cycle
+    bool alone = *limit == 0xFFFFFFFF && !halfCycles && !core->memory.arm9Cost &&
+        !(!arm7 && core->interpreter[0].fullSpeedItcm && Interpreter::itcm(address));
+    if (block && block->guard && block->address == address && block->thumb == thumb && !alone) return false;
+    if (block && block->guard && block->address == address && block->thumb == thumb && !guardMatches(block)) {
+        // An instruction that keeps being patched was patched to something its block doesn't have, so compile it
+        // again for that and what it was
+        guardPrev = block->variants[0];
+        block = nullptr;
+    }
     if (!block || block->address != address || block->thumb != thumb) {
-        // An instruction that keeps being patched is run by the interpreter, see notePatch
+        // An instruction that keeps being patched gets a block of its own with generated code, see notePatch, or is
+        // run by the interpreter
         int page = pageIndex(host);
-        if (page >= 0 && pages[page].patched && isPatched(pages[page], host, thumb ? 2 : 4))
+        if (page >= 0 && pages[page].patched && isPatched(pages[page], host, thumb ? 2 : 4) &&
+                (thumb || !alone || !codeArea || testing || OSGetCoreId() != codeCore))
             return false;
         if (codeFull()) {
             evictChunk();
@@ -769,7 +799,7 @@ bool Jit::run(const uint32_t *limit) {
         uint8_t *codeBefore = codePtr;
 #endif
         JS_START(compileStart);
-        block = compile(address, thumb, host, index);
+        block = compile(address, thumb, host, index, guardPrev);
         JS_ADD(JS_TOTAL, compileStart);
 #ifdef JIT_SPLIT
         jitSplitBlocks++;
@@ -817,11 +847,46 @@ int Jit::interleave(const uint32_t *limit) {
         core->sliceLimit = core->interpreter[1].cycles + core->sliceSize();
         return 1;
     }
+    if (limit == &core->singleLimit)
+        return runTasks();
     if (limit != &core->interpreter[1].cycles)
         return 0;
 
     // Otherwise run the ARM7 like the interpreter's loop would, until the ARM9 or a task is due
     return Interpreter::runArm7UntilArm9(*core) && !codeChanged;
+}
+
+int Jit::runTasks() {
+    // With the ARM9 running alone, run the tasks that are due like the run loop would, then go on through the
+    // dispatcher if they left the CPU as it was, which finds the block the run loop would; leaving and coming back costs
+    // much more than the tasks often do. It stops if a task took an interrupt, changed code or the CPU's speed, or
+    // stopped the run loop, which then returns. Returns 2 to dispatch, or 0 to stop
+    Interpreter &arm = core->interpreter[0];
+    if (codeChanged) return 0;
+    uint32_t pc = arm.registersUsr[15], cpsr = arm.cpsr;
+    // The run loop fills the pipeline before going on, which can read memory with side effects outside mapped pages
+    if (!core->memory.readMap9A[(pc - 4) >> 12] || !core->memory.readMap9A[pc >> 12]) return 0;
+    arm.lazyPipeline = false;
+    EP_START(tasks);
+    do {
+        core->globalCycles = core->events[0].cycles;
+        while (core->events[0].cycles <= core->globalCycles) {
+            EP_TASK(*core);
+            core->events.popFront();
+        }
+        if (!core->running.exchange(true)) {
+            core->leaveRun = true;
+            break;
+        }
+        core->globalCycles = std::max(core->globalCycles, arm.cycles);
+    }
+    while (core->events[0].cycles <= arm.cycles);
+    EP_ADD(EP_TASKS, tasks);
+    arm.lazyPipeline = true;
+    if (core->leaveRun || codeChanged || arm.registersUsr[15] != pc || arm.cpsr != cpsr || arm.halted ||
+            Settings::fastTiming != codeFast || nextHalfCycles != halfCycles)
+        return 0;
+    return 2;
 }
 
 void Jit::writeCpsrCall(Interpreter *arm, uint32_t opcode, uint32_t value) {
@@ -1127,7 +1192,7 @@ void Jit::execute(JitBlock *block, const uint32_t *limit) {
         bool thumb = arm.cpsr & BIT(5);
         uint32_t address = arm.registersUsr[15] - (thumb ? 2 : 4);
         JitCacheEntry &entry = cacheEntry(cacheKey(address, thumb));
-        if (entry.key != cacheKey(address, thumb) || !entry.block)
+        if (entry.key != cacheKey(address, thumb) || !entry.block || entry.block->guard)
             break;
         block = entry.block;
     }
