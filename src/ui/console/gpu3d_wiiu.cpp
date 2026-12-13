@@ -351,6 +351,9 @@ private:
         uint32_t paletteChanges; // Palette mapping changes when the data was hashed
     };
     std::unordered_map<uint32_t, PaletteHash> paletteHashes;
+    static const int EXPIRE_SLICES = 16; // How many frames it takes to look at every cached texture and hash for expiry
+    int expireSlice = 0;
+    std::vector<uint64_t> expired;
     std::vector<GX2Texture*> updated;
     std::vector<GpuDraw> draws;
     uint32_t frameCount = 0;
@@ -754,28 +757,26 @@ void Gpu3DWiiU::run() {
 
 void Gpu3DWiiU::freeTextures() {
     // Let go of textures that haven't been used for a couple of seconds, which the GPU has finished with
+    // Each frame looks at a sixteenth of each table's buckets, so walking scenes of hundreds of small textures, like
+    // Bowser's Inside Story's sprites drawn with 3D, takes a small, even time each frame instead of walking all of them every frame
     HB_TICK_TIMER(hbExpire);
-    for (auto it = textures.begin(); it != textures.end();) {
-        if (frameCount - it->second.frame > 120) {
-            if (it->second.texture) releaseTexture(it->second.texture);
-            it = textures.erase(it);
+    expireSlice = (expireSlice + 1) % EXPIRE_SLICES;
+    auto expire = [&](auto &table, auto release) {
+        size_t buckets = table.bucket_count();
+        size_t first = buckets * expireSlice / EXPIRE_SLICES, last = buckets * (expireSlice + 1) / EXPIRE_SLICES;
+        expired.clear();
+        for (size_t b = first; b < last; b++)
+            for (auto it = table.begin(b); it != table.end(b); it++)
+                if (frameCount - it->second.frame > 120) expired.push_back(it->first);
+        for (uint64_t key: expired) {
+            auto it = table.find(key);
+            release(it->second);
+            table.erase(it);
         }
-        else {
-            it++;
-        }
-    }
-    for (auto it = texelHashes.begin(); it != texelHashes.end();) {
-        if (frameCount - it->second.frame > 120)
-            it = texelHashes.erase(it);
-        else
-            it++;
-    }
-    for (auto it = paletteHashes.begin(); it != paletteHashes.end();) {
-        if (frameCount - it->second.frame > 120)
-            it = paletteHashes.erase(it);
-        else
-            it++;
-    }
+    };
+    expire(textures, [&](CachedTexture &cached) { if (cached.texture) releaseTexture(cached.texture); });
+    expire(texelHashes, [](TexelHash&) {});
+    expire(paletteHashes, [](PaletteHash&) {});
 
     // Size the pool once a game is running; finding malloc's free memory walks all its free blocks, which is slow
 #ifndef GPU_NO_TEXTURE_POOL
