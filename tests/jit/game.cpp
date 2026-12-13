@@ -698,6 +698,20 @@ static void melonDump(Core *core, const char *path) {
     fclose(f);
 }
 
+#ifdef PGO_GEN
+// Profiled builds (tests/pgo/generate.sh) write their counts at the end, adding them to the files' counts so far; runs
+// at once share the files, and the harness can't lock them, so each takes a turn by creating the file PGO_LOCK names
+#include <fcntl.h>
+extern "C" void __gcov_dump();
+static void writeProfile() {
+    int lock;
+    while ((lock = open(PGO_LOCK, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    __gcov_dump();
+    close(lock);
+    unlink(PGO_LOCK);
+}
+#endif
 int main(int argc, char **argv) {
     if (argc < 5) {
         printf("Usage: game <system files folder> <NDS or GBA ROM, or - for none> <interp|portable|native|clear|set> <frames> [fast] [dsi] [firmware] [press=N] "
@@ -1112,7 +1126,12 @@ int main(int argc, char **argv) {
         // The count of samples made shows how far the sound is from the frames when it moves, and the ring's level how
         // far behind the frames it's played, in samples and milliseconds
         if (audio) printf("\taudio %016llX made %llu", (unsigned long long)audioHash, (unsigned long long)audioCount);
-        if (ring) printf("\tring %016llX dry %u level %u %.1f ms", (unsigned long long)ringHash, core->spu.ringDry,
+#ifdef FRAME_LOG
+        uint32_t dry = core->spu.ringDry;
+#else
+        uint32_t dry = 0; // Only counted for the frame log
+#endif
+        if (ring) printf("\tring %016llX dry %u level %u %.1f ms", (unsigned long long)ringHash, dry,
             core->spu.ringLevel(), core->spu.ringLevel() * 1000.0 / 32768);
         printf("\n");
 #ifdef JIT_GUEST
@@ -1168,5 +1187,8 @@ int main(int argc, char **argv) {
     if (!ppm.empty()) savePpm(ppm);
     core->sdMmc.flush(); // As the frontend does when it stops, since the core isn't deleted
     fflush(stdout);
+#ifdef PGO_GEN
+    writeProfile();
+#endif
     _exit(0);
 }

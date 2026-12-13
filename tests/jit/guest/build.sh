@@ -6,6 +6,8 @@ set -e
 here=$(cd "$(dirname "$0")"; pwd)
 core=$(cd "$here/../../../src/core"; pwd)
 out=$1; uni=$2; mutation=${3:-0}
+# Absolute, since the core is built from another folder
+mkdir -p "$out/obj"; out=$(cd "$out"; pwd); uni=$(cd "$uni" 2>/dev/null && pwd || echo "$uni")
 export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 bin=${DEVKITPPC:-$DEVKITPRO/devkitPPC}/bin
 [ -x "$bin/powerpc-eabi-g++" ] || { echo "the gcc- modes need devkitPPC in $bin"; exit 1; }
@@ -22,9 +24,17 @@ fi
 # As in the Makefile, without wut, which only the network code uses, and with the harness's coreinit for the codegen area;
 # FRAME_LOG and AUDIO_CAPTURE give game.cpp the sound, as in the console's debug builds
 machine="-DESPRESSO -mcpu=750 -meabi -mhard-float"
+# JIT_GUEST_WUT=1 compiles the core against wut's own headers, as the console build does, with the system functions it
+# calls in wut_stubs.cpp, so functions compile to the same shape as on the console (for profiles made here)
+guestInclude="-I$here/include"
+[ "$JIT_GUEST_WUT" != 1 ] || guestInclude="-I$here/include-wut -idirafter $DEVKITPRO/wut/include"
+# JIT_GUEST_NOAUDIO=1 leaves out the core's sound hook and the frame log's counters, which the console's normal builds
+# don't have; the sound hash, out.wav and the ring's dry count are then empty
+audioCapture="-DFRAME_LOG -DAUDIO_CAPTURE"
+[ "$JIT_GUEST_NOAUDIO" != 1 ] || audioCapture=
 dirs=$(cd "$core"; find . -type d -not -path './faad2*' -not -path './net/libslirp*' | sed "s|^\.|-I$core|")
 flags="-g -Ofast -fno-allow-store-data-races -flto -ffunction-sections $machine -DENDIAN_BIG -DNO_FDOPEN -DLOG_LEVEL=0
-    -DJIT_GUEST -DFRAME_LOG -DAUDIO_CAPTURE $JIT_TEST_CFLAGS -I$here -I$here/include $dirs -w"
+    -DJIT_GUEST $audioCapture $JIT_TEST_CFLAGS $JIT_GUEST_CFLAGS -I$here $guestInclude $dirs -w"
 faad="-g -O2 -w -ffunction-sections $machine -DHAVE_INTTYPES_H=1 -DHAVE_MEMCPY=1 -DHAVE_STRING_H=1 -DHAVE_STRINGS_H=1
     -DHAVE_SYS_STAT_H=1 -DHAVE_SYS_TYPES_H=1 -DHAVE_LRINTF=1 -DPACKAGE_VERSION=\"2.11.4\" -DAPPLY_DRC -DLC_ONLY_DECODER
     -DDISABLE_SBR -I$core/faad2"
@@ -41,22 +51,30 @@ build() {
     if [ ! -e "$obj" ] || [ "$src" -nt "$obj" ]; then "$@" -c "$src" -o "$obj" & pids+=($!); fi
     while [ "$(jobs -r | wc -l)" -ge 12 ]; do sleep 0.05; done
 }
+# GCC tells functions only this file can see, like lambdas and static functions, apart in profiles by the source path as
+# given and the object's name, so the core is built the way the Makefile builds it: from a folder one level below the
+# repository, as ../src/core/..., with the object named after the source file alone. Profiles made here then fit the
+# console build wherever the repository is (tests/pgo/generate.sh); a mutation's copy of the core is built in place
+if [ "$mutation" = 0 ]; then cd "$core/../../tests"; srcdir=../src/core; else srcdir=$core; fi
 for f in $(cd "$core"; find . -name '*.cpp' -not -path './net/libslirp*'); do
     # The network code is built as for the console, with its socket headers from wut, after everything else so the
     # harness's coreinit comes first
     extra=(); [ "$f" != ./net/net_slirp.cpp ] || extra=(-D__WIIU__ -D__WUT__ -idirafter "$DEVKITPRO/wut/include")
-    build "$core/$f" "$out/obj/$(echo "${f#./}" | tr '/' '_').o" "$bin/powerpc-eabi-g++" $flags "${extra[@]}"
+    base=$(basename "$f" .cpp)
+    build "$srcdir/${f#./}" "$out/obj/$(echo "${f#./}" | tr '/' '_').o" "$bin/powerpc-eabi-g++" $flags "${extra[@]}" \
+        -dumpdir '' -dumpbase "$base"
 done
 for f in $(cd "$core/faad2"; ls *.c); do
     build "$core/faad2/$f" "$out/obj/faad2_${f%.c}.o" "$bin/powerpc-eabi-gcc" $faad
 done
 build "$here/../game.cpp" "$out/obj/game.o" "$bin/powerpc-eabi-g++" $flags
 build "$here/runtime.cpp" "$out/obj/runtime.o" "$bin/powerpc-eabi-g++" $flags
+if [ "$JIT_GUEST_WUT" = 1 ]; then build "$here/wut_stubs.cpp" "$out/obj/wut_stubs.o" "$bin/powerpc-eabi-g++" $flags; else rm -f "$out/obj/wut_stubs.o"; fi
 build "$here/network.cpp" "$out/obj/network.o" "$bin/powerpc-eabi-g++" $flags -D__WIIU__ -D__WUT__ -idirafter "$DEVKITPRO/wut/include"
 build "$here/../shim/slirp.c" "$out/obj/slirp.o" "$bin/powerpc-eabi-gcc" -O2 -w $machine
 for p in "${pids[@]}"; do wait "$p" || { echo "guest build failed"; exit 1; }; done
 echo "$flags" > "$stamp"
-"$bin/powerpc-eabi-g++" -g -Ofast -flto=auto -Wno-odr $machine "$out"/obj/*.o -Wl,-Ttext-segment=0x02200000 -o "$out/guest.elf"
+"$bin/powerpc-eabi-g++" -g -Ofast -flto=auto -Wno-odr $machine $JIT_TEST_LDFLAGS "$out"/obj/*.o -Wl,-Ttext-segment=0x02200000 -o "$out/guest.elf"
 
 if [ ! -e "$out/host" ] || [ "$here/host.cpp" -nt "$out/host" ] || [ "$here/layout.h" -nt "$out/host" ]; then
     clang++ -std=c++17 -O2 -w -I"$here" -I"$uni/include" "$here/host.cpp" -L"$uni/build" -lunicorn -Wl,-rpath,"$uni/build" -o "$out/host"
