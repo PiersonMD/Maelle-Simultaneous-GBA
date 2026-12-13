@@ -180,6 +180,7 @@ public:
 
     void runCommands();
     void swapBuffers();
+    void finishSwap();
     bool shouldSwap() { return state == GX_HALTED; }
 
     uint32_t readGxStat();
@@ -294,17 +295,22 @@ private:
     // Commands can be executed on a worker thread, while the FIFO is still handled on the emulator thread
     // Commands are passed through a ring of words, and anything that reads their results waits for them first
     static const uint32_t QUEUE_SIZE = 0x10000;
+    // A word in place of a command's header that has the worker swap the output buffers; real headers never have it,
+    // since commands take at most 32 parameters
+    static const uint32_t SWAP_HEADER = 0xFFFFFFFF;
     // Each side only publishes its position now and then, and shared values are padded onto their own cache lines,
     // since sharing cache lines between cores is slow
     WorkerThread *worker = nullptr;
     bool workerHardware = false; // Whether the worker's priority was set for the hardware 3D renderer
     uint32_t *queue = nullptr, *queueAlloc = nullptr;
     uint32_t queueEnd = 0, queueStart = 0;
+    uint32_t swapsQueued = 0; // Buffer swaps queued for the worker, which it counts in swapsDone as it does them
     uint32_t fifoPolygonAttr = 0; // The FIFO's copies of polygonAttr and renderFar, which box tests also need
     bool fifoRenderFar = false;
     uint8_t padding1[64];
     std::atomic<uint32_t> queueHead;
     std::atomic<bool> workerSleeping;
+    std::atomic<uint32_t> swapsDone;
     uint8_t padding2[64];
     std::atomic<uint32_t> queueTail;
     std::atomic<bool> workerStop;
@@ -337,6 +343,7 @@ private:
     bool isDistantDot(Vertex *vertices, int size);
 
     void processVertices();
+    void swapOutput();
     void sortPolygons(bool manual);
     void addVertex();
     void addPolygon();

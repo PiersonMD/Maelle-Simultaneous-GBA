@@ -291,6 +291,8 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
 
 void Gpu3DRenderer::drawScanline(int line) {
     if (line == 0) {
+        // The geometry worker swaps the output buffers when it gets to the swap, so wait for it before reading them
+        core->gpu3D.finishSwap();
 #ifdef FRAME_CAPTURE
         // Record what the 3D frame starts with, until a capture is done, so the records stay those of its frames
         int captureState = FrameCapture::state.load();

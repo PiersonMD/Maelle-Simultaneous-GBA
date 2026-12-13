@@ -336,6 +336,8 @@ void Gpu3D::startWorker() {
     queueEnd = queueStart = 0;
     queueHead.store(0);
     queueTail.store(0);
+    swapsQueued = 0;
+    swapsDone.store(0);
     workerSleeping.store(false);
     workerStop.store(false);
     // Keep it on core 0 where threads can be placed, since core 2 also has the frontend and a hardware 3D renderer at the
@@ -391,8 +393,14 @@ void Gpu3D::runWorker() {
             workerSleeping.store(false);
         }
 
-        // Execute the next command
+        // Execute the next command, or swap the buffers where the emulator thread swapped them
         uint32_t header = queue[head & (QUEUE_SIZE - 1)];
+        if (header == SWAP_HEADER) {
+            swapOutput();
+            swapsDone.store(swapsDone.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            head++;
+            continue;
+        }
         uint8_t command = header;
         int count = header >> 8;
         uint32_t params[32];
@@ -819,8 +827,55 @@ void Gpu3D::swapBuffers() {
     // software threads, which can still be drawing the last scanlines when the emulator gets to V-blank
     core->gpu3DRenderer.finishHardwareFrame();
     core->gpu3DRenderer.finishSoftwareFrame();
-    // Process final vertices and reset the count, after any queued commands have run
-    sync();
+
+    // With a worker, the output buffers are swapped by the worker once it has run the commands queued before the swap,
+    // rather than waiting for it here; nothing reads them until the 3D frame starts 23 scanlines later, which waits for
+    // the swap then, so the emulator keeps running in the meantime
+    if (worker) {
+        SpinWait spin;
+        while (queueEnd + 1 + 8 - queueStart > QUEUE_SIZE) {
+            publishQueue(true);
+            spin.pause();
+            queueStart = queueHead.load();
+        }
+        uint32_t index = queueEnd & (QUEUE_SIZE - 1);
+        if (!(index & 7)) claimBlock(&queue[index]);
+        queue[index] = SWAP_HEADER;
+        queueEnd++;
+        swapsQueued++;
+        publishQueue(true);
+    }
+    else {
+        swapOutput();
+    }
+
+    // Invalidate the 3D so a new frame is drawn
+    core->gpu.invalidate3D();
+
+    // Unhalt the GXFIFO, and start executing commands if one is ready
+    if (!fifo.empty() && fifo.size() >= paramCounts[fifo.front().command]) {
+        core->schedule(GPU3D_COMMANDS, 2);
+        state = GX_RUNNING;
+    }
+    else {
+        state = GX_IDLE;
+        if (fifo.size() == 0) gxStat &= ~BIT(27); // Commands not executing
+    }
+}
+
+void Gpu3D::finishSwap() {
+    // Wait for the worker to swap the output buffers, before the 3D frame reads them
+    if (!worker || swapsDone.load(std::memory_order_acquire) == swapsQueued) return;
+    EP_START(wait);
+    publishQueue(true);
+    SpinWait spin;
+    while (swapsDone.load(std::memory_order_acquire) != swapsQueued)
+        spin.pause();
+    EP_ADD(EP_GEOM_SYNC, wait);
+}
+
+void Gpu3D::swapOutput() {
+    // Process final vertices and reset the count, on the worker if running, after the commands before the swap
     processVertices();
     processCount = 0;
 
@@ -855,19 +910,6 @@ void Gpu3D::swapBuffers() {
     HB_INC(HB_3D_SWAPS);
     polygonCountOut = polygonCountIn;
     polygonCountIn = 0;
-
-    // Invalidate the 3D so a new frame is drawn
-    core->gpu.invalidate3D();
-
-    // Unhalt the GXFIFO, and start executing commands if one is ready
-    if (!fifo.empty() && fifo.size() >= paramCounts[fifo.front().command]) {
-        core->schedule(GPU3D_COMMANDS, 2);
-        state = GX_RUNNING;
-    }
-    else {
-        state = GX_IDLE;
-        if (fifo.size() == 0) gxStat &= ~BIT(27); // Commands not executing
-    }
 }
 
 void Gpu3D::addVertex() {
