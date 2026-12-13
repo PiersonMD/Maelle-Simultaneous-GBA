@@ -48,6 +48,14 @@ Vector Vector::operator*(Matrix &mtx) {
     return result;
 }
 
+// Divide a 64-bit value with 32-bit division when both values fit, which gives the same result; 64-bit division is a
+// slow library call on the Wii U's 32-bit CPU, and vertices and clipping need a lot of them
+static FORCE_INLINE int64_t divide(int64_t num, int64_t den) {
+    if (num == (int32_t)num && den == (int32_t)den && !(num == INT32_MIN && den == -1))
+        return (int32_t)num / (int32_t)den;
+    return num / den;
+}
+
 Vertex Vertex::operator*(Matrix &mtx) {
     // Multiply a vertex with a matrix
     Vertex result = *this;
@@ -240,17 +248,17 @@ Vertex Gpu3D::intersection(Vertex *vtx1, Vertex *vtx2, int32_t val1, int32_t val
 
     // Interpolate the vertex coordinates
     Vertex vertex;
-    vertex.x = ((d2 * vtx1->x) - (d1 * vtx2->x)) / (d2 - d1);
-    vertex.y = ((d2 * vtx1->y) - (d1 * vtx2->y)) / (d2 - d1);
-    vertex.z = ((d2 * vtx1->z) - (d1 * vtx2->z)) / (d2 - d1);
-    vertex.w = ((d2 * vtx1->w) - (d1 * vtx2->w)) / (d2 - d1);
-    vertex.s = ((d2 * vtx1->s) - (d1 * vtx2->s)) / (d2 - d1);
-    vertex.t = ((d2 * vtx1->t) - (d1 * vtx2->t)) / (d2 - d1);
+    vertex.x = divide((d2 * vtx1->x) - (d1 * vtx2->x), d2 - d1);
+    vertex.y = divide((d2 * vtx1->y) - (d1 * vtx2->y), d2 - d1);
+    vertex.z = divide((d2 * vtx1->z) - (d1 * vtx2->z), d2 - d1);
+    vertex.w = divide((d2 * vtx1->w) - (d1 * vtx2->w), d2 - d1);
+    vertex.s = divide((d2 * vtx1->s) - (d1 * vtx2->s), d2 - d1);
+    vertex.t = divide((d2 * vtx1->t) - (d1 * vtx2->t), d2 - d1);
 
     // Interpolate the vertex color
-    uint8_t r = ((d2 * ((vtx1->color >> 0) & 0x3F)) - (d1 * ((vtx2->color >> 0) & 0x3F))) / (d2 - d1);
-    uint8_t g = ((d2 * ((vtx1->color >> 6) & 0x3F)) - (d1 * ((vtx2->color >> 6) & 0x3F))) / (d2 - d1);
-    uint8_t b = ((d2 * ((vtx1->color >> 12) & 0x3F)) - (d1 * ((vtx2->color >> 12) & 0x3F))) / (d2 - d1);
+    uint8_t r = divide((d2 * ((vtx1->color >> 0) & 0x3F)) - (d1 * ((vtx2->color >> 0) & 0x3F)), d2 - d1);
+    uint8_t g = divide((d2 * ((vtx1->color >> 6) & 0x3F)) - (d1 * ((vtx2->color >> 6) & 0x3F)), d2 - d1);
+    uint8_t b = divide((d2 * ((vtx1->color >> 12) & 0x3F)) - (d1 * ((vtx2->color >> 12) & 0x3F)), d2 - d1);
     vertex.color = (vtx1->color & 0xFC0000) | (b << 12) | (g << 6) | r;
     return vertex;
 }
@@ -807,8 +815,8 @@ void Gpu3D::processVertices() {
     // Z coordinates (and depth values in general) are 24-bit
     for (int i = processCount; i < vertexCountIn; i++) {
         if (verticesIn[i].w != 0) {
-            verticesIn[i].x = (( (int64_t)verticesIn[i].x + verticesIn[i].w) * w / (verticesIn[i].w * 2) + x) & xMask;
-            verticesIn[i].y = ((-(int64_t)verticesIn[i].y + verticesIn[i].w) * h / (verticesIn[i].w * 2) + y) & yMask;
+            verticesIn[i].x = (divide(( (int64_t)verticesIn[i].x + verticesIn[i].w) * w, verticesIn[i].w * 2) + x) & xMask;
+            verticesIn[i].y = (divide((-(int64_t)verticesIn[i].y + verticesIn[i].w) * h, verticesIn[i].w * 2) + y) & yMask;
             // Depths are kept to the 24-bit range, as melonDS does: a vertex on the near plane can land just below 0,
             // and an unsigned depth there would wrap when interpolated along an edge to a vertex in front of it
             int64_t z = (((((int64_t)verticesIn[i].z << 14) / verticesIn[i].w) + 0x3FFF) << 9);
@@ -913,31 +921,32 @@ void Gpu3D::swapOutput() {
 }
 
 void Gpu3D::addVertex() {
-    // Set the new vertex
+    // Set the new vertex, with a W of 1.0
     if (vertexCountIn >= 6144) return core->gpu3DRenderer.setRamOverflow();
-    verticesIn[vertexCountIn] = savedVertex;
-    verticesIn[vertexCountIn].w = 1 << 12;
+    Vertex &vertex = verticesIn[vertexCountIn];
+    vertex = savedVertex;
+    vertex.w = 1 << 12;
+    int64_t vx = vertex.x, vy = vertex.y, vz = vertex.z;
 
-    // Transform the texture coordinates
+    // Transform the texture coordinates with the texture matrix, using the texture coordinates in place of its
+    // translation; only the first two columns are needed, and with W at 1.0 the translation is only shifted
     if (textureCoordMode == 3) {
-        // Get the texture matrix with the texture coordinates
-        Matrix matrix = mtx.texture;
-        matrix.data[12] = (int32_t)s << 12;
-        matrix.data[13] = (int32_t)t << 12;
-
-        // Multiply the vertex with the texture matrix
-        Vertex vertex = verticesIn[vertexCountIn] * matrix;
-
-        // Save the transformed coordinates
-        verticesIn[vertexCountIn].s = vertex.x >> 12;
-        verticesIn[vertexCountIn].t = vertex.y >> 12;
+        const int32_t *m = mtx.texture.data;
+        int32_t ts = (vx * m[0] + vy * m[4] + vz * m[8] + (int64_t)((int32_t)s << 12) * (1 << 12)) >> 12;
+        int32_t tt = (vx * m[1] + vy * m[5] + vz * m[9] + (int64_t)((int32_t)t << 12) * (1 << 12)) >> 12;
+        vertex.s = ts >> 12;
+        vertex.t = tt >> 12;
     }
 
     // Update the clip matrix if necessary
     mtx.updateClip();
 
-    // Transform the vertex
-    verticesIn[vertexCountIn] = verticesIn[vertexCountIn] * mtx.clip;
+    // Transform the vertex with the clip matrix, the same way as multiplying it, but shifting the translation for W
+    const int32_t *c = mtx.clip.data;
+    vertex.x = (vx * c[0] + vy * c[4] + vz * c[8] + (int64_t)c[12] * (1 << 12)) >> 12;
+    vertex.y = (vx * c[1] + vy * c[5] + vz * c[9] + (int64_t)c[13] * (1 << 12)) >> 12;
+    vertex.z = (vx * c[2] + vy * c[6] + vz * c[10] + (int64_t)c[14] * (1 << 12)) >> 12;
+    vertex.w = (vx * c[3] + vy * c[7] + vz * c[11] + (int64_t)c[15] * (1 << 12)) >> 12;
 
     // Move to the next vertex
     vertexCountIn++;
