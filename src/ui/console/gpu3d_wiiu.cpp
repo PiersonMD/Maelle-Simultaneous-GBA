@@ -1172,7 +1172,22 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // How the polygons are drawn to the color, attributes and depth buffers for a pass, set up after clearing them
     GX2ChannelMask colorMask = GX2_CHANNEL_MASK_RGBA;
     bool attribs = writeAttribs;
+
+    // The state plain draws last set, which later plain draws only send again where it differs
+    struct BoundState {
+        bool valid;
+        WHBGfxShaderGroup *vertexGroup, *pixelGroup;
+        GX2Texture *texture;
+        int sampler;
+        uint32_t texWidth, texHeight;
+        bool toon, translucent, depthWrite;
+        GX2CompareFunction func, stencilFunc;
+        uint8_t stencil;
+        GX2ChannelMask colorMask, attribMask;
+    } bound = {};
+
     auto setupPass = [&](int pass) {
+        bound.valid = false;
         GX2ColorBuffer &target = pass ? colorBuffer : msaaColor;
         GX2ColorBuffer &attribTarget = pass ? attribTarget1 : msaaAttribs;
         GX2DepthBuffer &depthTarget = pass ? depthBuffer : msaaDepth;
@@ -1346,6 +1361,79 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // the polygon where the depth isn't past it and clear it elsewhere; the draw then only goes where it's set,
         // clearing it where it draws. The bits left over only matter to shadows, which then make their marks again
         bool equalMarks = draw.depthEqual && !draw.shadow;
+
+        // Most draws take the plain path below, and in scenes of many small textured polygons, like Bowser's Inside
+        // Story's sprites drawn with 3D, a run of them often differs only in texture, so only the state that differs
+        // from what's set is sent; any other path forgets what's set, as do a new pass and taking GX2 again
+        if (!equalMarks && !draw.shadow && !draw.split && !(draw.translucent && clearUnblended)) {
+            WHBGfxShaderGroup *pixelGroup = &(draw.band ? bandGroups : groups)[draw.shader];
+            WHBGfxShaderGroup *vertexGroup = draw.rows ? &rowGroup : pixelGroup;
+            GX2ChannelMask attribMask = !attribs ? NO_CHANNELS : draw.solid ? GX2_CHANNEL_MASK_RGBA :
+                draw.depthWrite ? GX2_CHANNEL_MASK_G : NO_CHANNELS;
+            GX2CompareFunction stencilFunc = draw.solid ? GX2_COMPARE_FUNC_ALWAYS : GX2_COMPARE_FUNC_NOT_EQUAL;
+            bool all = !bound.valid;
+            // Constants are sent again with new shaders too, in case setting those changes them
+            bool shaders = all || bound.vertexGroup != vertexGroup || bound.pixelGroup != pixelGroup;
+            if (shaders) {
+                GX2SetFetchShader(&vertexGroup->fetchShader);
+                GX2SetVertexShader(vertexGroup->vertexShader);
+                GX2SetPixelShader(pixelGroup->pixelShader);
+                if (draw.rows) GX2SetVertexUniformReg(0, 16, rowParams);
+                bound.vertexGroup = vertexGroup;
+                bound.pixelGroup = pixelGroup;
+            }
+            if (draw.texture) {
+                if (all || bound.texture != draw.texture) {
+                    GX2SetPixelTexture(draw.texture, 0);
+                    bound.texture = draw.texture;
+                }
+                if (all || bound.sampler != draw.sampler) {
+                    GX2SetPixelSampler(&samplers[draw.sampler], 0);
+                    bound.sampler = draw.sampler;
+                }
+                if (shaders || bound.texWidth != draw.texture->surface.width ||
+                        bound.texHeight != draw.texture->surface.height) {
+                    float texelSize[] = { 1.0f / draw.texture->surface.width, 1.0f / draw.texture->surface.height, 0, 0 };
+                    GX2SetPixelUniformReg(0, 4, texelSize);
+                    bound.texWidth = draw.texture->surface.width;
+                    bound.texHeight = draw.texture->surface.height;
+                }
+            }
+            if (draw.shader == 7 && (shaders || !bound.toon)) {
+                GX2SetPixelTexture(&toonTexture, 1);
+                GX2SetPixelSampler(&samplers[0], 1);
+                GX2SetPixelUniformReg(4, 4, toonMode);
+                bound.toon = true;
+            }
+            if (all || bound.translucent != draw.translucent) {
+                GX2SetColorControl(GX2_LOGIC_OP_COPY, draw.translucent ? 0x01 : 0x00, FALSE, TRUE);
+                bound.translucent = draw.translucent;
+            }
+            if (all || bound.depthWrite != draw.depthWrite || bound.func != func || bound.stencilFunc != stencilFunc) {
+                GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, TRUE, FALSE, stencilFunc,
+                    GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_STENCIL_FUNCTION_KEEP);
+                bound.depthWrite = draw.depthWrite;
+                bound.func = func;
+                bound.stencilFunc = stencilFunc;
+            }
+            if (all || bound.stencil != draw.stencil) {
+                GX2SetStencilMask(0x7F, 0x7F, draw.stencil, 0x7F, 0x7F, draw.stencil);
+                bound.stencil = draw.stencil;
+            }
+            if (all || bound.colorMask != colorMask || bound.attribMask != attribMask) {
+                GX2SetTargetChannelMasks(colorMask, attribMask, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS);
+                bound.colorMask = colorMask;
+                bound.attribMask = attribMask;
+            }
+            bound.valid = true;
+            drawDraw(draw);
+            return;
+        }
+        bound.valid = false;
+
         if (equalMarks) {
             if (masksEnd) marksLost = true;
             GX2SetFetchShader(&farGroup.fetchShader);
@@ -1598,6 +1686,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         sentRows = rowCount;
     };
     auto sendBuilt = [&]() {
+        // GX2 may have been used by others since the last draws were sent
+        bound.valid = false;
         showBuilt();
         for (; sentDraws < draws.size(); sentDraws++)
             submitDraw(draws[sentDraws]);
