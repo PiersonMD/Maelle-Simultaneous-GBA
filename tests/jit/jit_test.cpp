@@ -482,6 +482,7 @@ static bool runOracle(Case &c, State &out, uint32_t &cycles, std::vector<Snapsho
         bool pass = block->thumb || Interpreter::condition[((op >> 24) & 0xF0) | (arm.cpsr >> 28)] != 0;
         bool jumped = false;
         int cost = 1;
+        uint32_t cpsrIn = arm.cpsr;
         if (kind == NK_NONE) {
             if (pass) {
                 bool jump = c.fakeJumps && c.fakeJumps(op, block->thumb);
@@ -525,6 +526,8 @@ static bool runOracle(Case &c, State &out, uint32_t &cycles, std::vector<Snapsho
                 ((op & 0xF000) != 0xD000 || cost == 3);
             jumped = arm.registersUsr[15] != pc || thumbJump || (!block->thumb && rigKindJumps(kind));
         }
+        // An MSR that switches to THUMB goes on through the dispatcher, like a jump to the next instruction
+        if (kind == NK_MSR && ((arm.cpsr ^ cpsrIn) & BIT(5))) jumped = true;
         cycles += cost << c.cpu;
         saveOracle(arm, s);
         trace.push_back({ s, START_CYCLES + cycles });
@@ -1494,11 +1497,11 @@ static void suiteLiveness() {
         }
     }
 
-    // What the JIT works out for a few blocks, directly; MRS ends a block when one is compiled, so only this shows that
-    // it counts as reading the flags. Each is the flags read after every instruction but the branch that ends it
+    // What the JIT works out for a few blocks, directly. MRS checks on its own like a store, so every flag is read
+    // before it. Each is the flags read after every instruction but the branch that ends it
     static const struct { std::vector<uint32_t> ops; std::vector<uint8_t> live; } known[] = {
         { { 0xE0900001, 0xE0100001, 0xE0A44005, 0xE1500001, 0xEA000000 }, { 0x2, 0x2, 0x0, 0xF } }, // ADDS, ANDS, ADC, CMP
-        { { 0xE0900001, 0xE10F4000, 0xE1500001, 0xEA000000 }, { 0xF, 0x0, 0xF } }, // ADDS, MRS, CMP
+        { { 0xE0900001, 0xE10F4000, 0xE1500001, 0xEA000000 }, { 0xF, 0xF, 0xF } }, // ADDS, MRS, CMP
         { { 0xE0900001, 0xE1B00081, 0xEA000000 }, { 0x1, 0xF } }, // ADDS, MOVS with LSL
         { { 0xE0900001, 0xE5876004, 0xE1500001, 0xEA000000 }, { 0xF, 0xF, 0xF } }, // ADDS, STR, CMP
         { { 0xE0900001, 0x03A04001, 0xE1500001, 0xEA000000 }, { 0xF, 0x0, 0xF } }, // ADDS, MOVEQ, CMP

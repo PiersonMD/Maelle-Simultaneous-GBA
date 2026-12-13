@@ -271,7 +271,11 @@ bool Jit::endsBlock(uint32_t op, bool thumb) {
     if ((op >> 28) == 0xF) return true; // Reserved condition, including BLX label
     if ((op & 0x0F000000) == 0x0F000000) return true; // SWI #i
     if ((op & 0x0F000010) == 0x0E000010) return true; // MRC/MCR
-    if ((op & 0x0D900000) == 0x01000000) return true; // MRS/MSR, BX, BLX and other miscellaneous opcodes
+    // MRS and MSR with native code go on in the block, since games switch interrupts off and back on with them all the
+    // time; after an MSR that switches to THUMB, the next instruction is looked up again
+    if ((op & 0x0FBF0FFF) == 0x010F0000 && ((op >> 12) & 0xF) != 15) return false; // MRS
+    if (((op & 0x0FB000F0) == 0x01200000 || (op & 0x0FB00000) == 0x03200000) && (op & 0x00090000)) return false; // MSR
+    if ((op & 0x0D900000) == 0x01000000) return true; // BX, BLX and other miscellaneous opcodes
     if ((op >> 28) != 0xE) return false;
     if ((op & 0x0E000000) == 0x0A000000) return true; // B/BL label
     if ((op & 0x0C00F000) == 0x0000F000) return true; // Data processing or loads with Rd = PC
@@ -1115,7 +1119,7 @@ void Jit::execute(JitBlock *block, const uint32_t *limit) {
                 pc -= step;
                 continue;
             }
-            if (arm.registersUsr[15] != pc) break; // Jumped
+            if (arm.registersUsr[15] != pc || bool(arm.cpsr & BIT(5)) != block->thumb) break; // Jumped or switched
         }
         if (stop) break;
 

@@ -2331,6 +2331,7 @@ static bool mayJump(uint32_t op, bool thumb) {
     if ((op & 0x0F000000) == 0x0F000000) return true; // SWI
     if ((op & 0x0E000000) == 0x0A000000) return true; // B/BL
     if ((op & 0x0FFFFFD0) == 0x012FFF10) return true; // BX/BLX
+    if ((op & 0x0FB000F0) == 0x01200000 || (op & 0x0FB00000) == 0x03200000) return false; // MSR, whose Rd bits are set
     if ((op & 0x0C00F000) == 0x0000F000) return true; // Data processing with Rd = PC
     if ((op & 0x0C10F000) == 0x0410F000) return true; // LDR PC
     if ((op & 0x0E108000) == 0x08108000) return true; // LDM with PC
@@ -2433,7 +2434,8 @@ bool Jit::batched(JitBlock *block, size_t i) {
     if (!codeFast || testing || block->exact || i >= block->instrs.size()) return false;
     uint32_t op = armOpcode(block, i);
     int kind = nativeKind(op, arm7);
-    if (kind == NK_ALU || kind == NK_MULTIPLY || kind == NK_MISC) return true;
+    // MRS checks on its own, as it did when it ended blocks, so what runs around it stays the same
+    if (kind == NK_ALU || kind == NK_MULTIPLY || (kind == NK_MISC && (op & BIT(4)))) return true;
     return (kind == NK_TRANSFER || kind == NK_HALF || kind == NK_BLOCK) && (op & BIT(20));
 }
 
@@ -2618,6 +2620,17 @@ void Jit::emitInstr(PpcEmitter &e, JitBlock *block, size_t i, uint32_t pc, bool 
     else if (!block->thumb && native && nativeKind(op, arm7) == NK_BLX) {
         block->links.push_back({ e.here(), blxTarget(op, pc) | 1, nullptr, false });
         e.b(codeDispatch);
+    }
+    else if (!block->thumb && native && nativeKind(op, arm7) == NK_MSR && (op & 0x00410000) == 0x00010000 &&
+            i + 1 < block->instrs.size()) {
+        // An MSR that switched to THUMB goes on through the dispatcher, which finds the next instruction as THUMB
+        e.lwz(4, offCpsr, R_ARM);
+        e.andi_(4, 4, BIT(5));
+        uint32_t *same = e.here();
+        e.beq(nullptr);
+        e.stw(R_PC, offPc, R_ARM);
+        e.b(codeDispatch);
+        e.patchBc(same);
     }
     else if (i + 1 < block->instrs.size() && mayJump(raw, block->thumb)) {
         e.lwz(4, offPc, R_ARM);
