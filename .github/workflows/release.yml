@@ -70,10 +70,11 @@ jobs:
         path: build-manual
     - name: Compile
       # The ARM parts and the manual download to their places in the tree. MiGoomba is already built, and -o keeps make
-      # from building it again, which would need libgba; -o manual keeps the converted manual
+      # from building it again, which would need libgba; -o manual keeps the converted manual. PGO_STRICT=1 stops a
+      # release built with profiles that no longer fit the code or this image's GCC, see tests/pgo/generate.sh
       run: |
         cp savesync/dsi/maelle-sync.nds .
-        make -j$(nproc) -o migoomba -o manual VERSION=${{ github.ref_name }}
+        make -j$(nproc) -o migoomba -o manual VERSION=${{ github.ref_name }} PGO_STRICT=1
     - name: Publish
       uses: softprops/action-gh-release@v2
       with:

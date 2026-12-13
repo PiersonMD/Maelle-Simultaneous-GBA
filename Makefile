@@ -42,6 +42,14 @@ FAADFLAGS := -g -O2 -w -ffunction-sections $(MACHDEP) -DHAVE_INTTYPES_H=1 -DHAVE
 # Its Maelle build drives GPIO pin 3 for GB rumble carts, as GBA rumble carts do
 DEVKITARM ?= $(DEVKITPRO)/devkitARM
 
+# Profile-guided optimisation: the core's files with a profile in pgo/ are built with it, so GCC lays out, inlines and
+# unrolls their code by how often each part ran in tests/pgo/generate.sh's runs of a few games. A profile only stops
+# fitting a function when the function's code changes, which then builds as without profiles; the build lists how many
+# did after linking. PGO=0 builds without profiles (clean the build folder when switching), and PGO_STRICT=1, which
+# release builds use, fails the build when any profile doesn't fit the code or was made by another GCC
+PGO ?= 1
+PGO_STRICT ?= 0
+
 # The manual, converted from the wiki into pages built into the app, which the Manual setting shows; each build
 # updates its copy of the wiki first, or keeps the last one when offline. CI converts it in its own job and skips this
 # with -o manual
@@ -64,7 +72,12 @@ export LD := $(CXX)
 export OUTPUT := $(CURDIR)/$(NAME)
 export DEPSDIR := $(CURDIR)/$(BUILD)
 export LIBPATHS := $(foreach dir,$(INCS),-L$(dir)/lib)
-export VPATH := $(foreach dir,$(SRCS) $(SLIRPSRCS) $(FAAD),$(CURDIR)/$(dir)) $(foreach dir,$(DATA),$(CURDIR)/$(dir))
+# The sources are found by their path from the build folder, like ../src/core/arm/jit.cpp, since GCC tells functions only
+# their file can see apart in profiles by the source path, which then stays the same wherever the repository is
+space := $(subst ,, )
+TOP := $(if $(filter /%,$(BUILD)),$(CURDIR),$(subst $(space),/,$(patsubst %,..,$(subst /, ,$(BUILD)))))
+export VPATH := $(foreach dir,$(SRCS),$(TOP)/$(dir)) $(foreach dir,$(SLIRPSRCS) $(FAAD),$(CURDIR)/$(dir)) \
+    $(foreach dir,$(DATA),$(CURDIR)/$(dir))
 export FAADINCLUDE := -I$(CURDIR)/$(FAAD)
 export MIGOOMBAGBA := $(CURDIR)/$(MIGOOMBA)/migoomba_maelle.gba
 export MANUALCPP := $(CURDIR)/$(MANUAL)/manual_pages.cpp
@@ -77,6 +90,9 @@ CFILES := $(foreach dir,$(SLIRPSRCS),$(notdir $(wildcard $(dir)/*.c)))
 export FAADOFILES := $(patsubst %.c,%.o,$(notdir $(wildcard $(FAAD)/*.c)))
 BMPFILES := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.bmp)))
 GSHFILES := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.gsh)))
+export PGOSRC := $(CURDIR)/pgo
+# Profiles whose source file is gone, which strict builds refuse
+export PGOORPHANS := $(filter-out $(basename $(CPPFILES)),$(basename $(notdir $(wildcard pgo/*.gcda))))
 export OFILES := $(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(FAADOFILES) $(BMPFILES:.bmp=.o) $(addsuffix .o,$(GSHFILES)) \
     migoomba_maelle.gba.o forwarder.rpx.o icon.tga.gz.o manual_pages.o
 
@@ -103,6 +119,10 @@ $(BUILD): migoomba manual
 	@printf '#define MAELLE_VERSION "%s"\n#define MAELLE_BUILT "%s"\n#define MAELLE_DEV %s\n' '$(VERSION)' '$(BUILT)' \
 		'$(DEV)' > $@/version.tmp
 	@cmp -s $@/version.tmp $@/version.h && rm $@/version.tmp || mv $@/version.tmp $@/version.h
+	@# GCC looks for each object's profile under the object's whole path with its slashes as #
+	@rm -rf $@/pgo
+	@if [ "$(PGO)" = 1 ]; then mkdir -p $@/pgo; prefix=$$(cd $@; pwd | tr / '#'); \
+		for f in pgo/*.gcda; do [ ! -e "$$f" ] || cp -p "$$f" "$@/pgo/$$prefix#$${f##*/}"; done; fi
 	$(MAKE) -C $(BUILD) -f $(CURDIR)/Makefile
 
 build-shader:
@@ -117,7 +137,34 @@ else
 all: $(OUTPUT).wuhb
 $(OUTPUT).wuhb: $(OUTPUT).rpx
 $(OUTPUT).rpx: $(OUTPUT).elf
-$(OUTPUT).elf: $(OFILES)
+$(OUTPUT).elf: $(OFILES) | pgo-report
+
+# The core's files with profiles, rebuilt when their profile changes; each one's compiler messages are kept in its .log
+# for pgo-report. Missing profiles are left quiet, since parts that never ran in the profiling runs have none, and
+# functions moved since profiling still use theirs, which GCC warns about without failing
+PGOBASES := $(if $(filter 1,$(PGO)),$(basename $(notdir $(wildcard $(PGOSRC)/*.gcda))))
+PGOFLAGS := -fprofile-use=$(CURDIR)/pgo -fprofile-partial-training -Wno-missing-profile -Wno-error=coverage-mismatch
+$(foreach b,$(PGOBASES),$(eval $(b).o: $(PGOSRC)/$(b).gcda))
+
+%.o: %.cpp
+	$(SILENTMSG) $(notdir $<)
+	$(ADD_COMPILE_COMMAND) add $(CC) "$(CPPFLAGS) $(CXXFLAGS) -c $< -o $@" $<
+	$(SILENTCMD)$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CPPFLAGS) $(CXXFLAGS) $(if $(filter $*,$(PGOBASES)),$(PGOFLAGS)) \
+		-c $< -o $@ 2> $*.log; s=$$?; cat $*.log >&2; exit $$s
+
+# How many functions changed since they were profiled, from the compiler messages of every profiled file
+.PHONY: pgo-report
+pgo-report: $(OFILES)
+	@if [ -n "$(PGOBASES)" ]; then \
+		changed=$$(cat $(addsuffix .log,$(PGOBASES)) 2>/dev/null | grep -o "function '.*' does not match" | sort -u | \
+			wc -l | tr -d ' '); \
+		made=$$(cat $(PGOSRC)/compiler.txt 2>/dev/null); have=$$($(CXX) -dumpfullversion); \
+		echo "PGO: $(words $(PGOBASES)) files profiled, $$changed functions changed since profiling"; \
+		[ "$$made" = "$$have" ] || echo "PGO: profiles made with GCC $$made, building with $$have, so they're ignored"; \
+		[ -z "$(PGOORPHANS)" ] || echo "PGO: profiles without a source file: $(PGOORPHANS)"; \
+		if [ "$(PGO_STRICT)" = 1 ] && { [ "$$changed" != 0 ] || [ "$$made" != "$$have" ] || [ -n "$(PGOORPHANS)" ]; }; \
+			then echo "PGO: profiles out of date, run tests/pgo/generate.sh"; exit 1; fi; \
+	elif [ "$(PGO_STRICT)" = 1 ]; then echo "PGO: no profiles in pgo/"; exit 1; fi
 
 $(FAADOFILES): %.o: %.c
 	@echo $(notdir $<)
