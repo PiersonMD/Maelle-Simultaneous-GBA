@@ -665,6 +665,8 @@ void Gpu::scanline256() {
         // In fast 2D mode, the threads draw behind the emulator, so an H-blank DMA into palette or VRAM would also change
         // scanlines they haven't drawn yet; wait for the engines it writes to finish this scanline first
         // Golden Sun: Dark Dawn's title screen shows a bitmap on engine B by copying each scanline to the same VRAM row
+        // Rather than only waiting, the emulator draws the engine's queued lines itself whenever no thread has them,
+        // since on frames with 3D one thread can be waiting for the 3D while the other's core is busy with the GPU
         if (thread && fastFrame) {
             uint8_t engines = core->dma[0].displayEngines(2) | core->ndma[0].displayEngines(0x7);
             for (int i = 0; i < 2; i++) {
@@ -672,8 +674,14 @@ void Gpu::scanline256() {
                 EP_START(wait);
                 HB_SET(HB_EMU_WAIT, 2);
                 SpinWait spin;
-                while (linesDone[i].load() <= vCount)
+                while (linesDone[i].load() <= vCount) {
+                    if (drawerLocks[i].try_lock()) {
+                        while (linesDone[i].load() <= vCount && fastEntry(i));
+                        drawerLocks[i].unlock();
+                        continue;
+                    }
                     spin.pause();
+                }
                 HB_SET(HB_EMU_WAIT, 0);
                 EP_ADD(EP_WAIT2D, wait);
             }
