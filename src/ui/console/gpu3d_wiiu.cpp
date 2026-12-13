@@ -342,6 +342,15 @@ private:
         std::vector<uint16_t> bases;
     };
     std::unordered_map<uint64_t, TexelHash> texelHashes;
+
+    // Palette hashes are shared the same way by every texture using a palette, except compressed ones, whose blocks pick
+    // parts of it; some games draw hundreds of textures with one 256-color palette and remap palettes every frame
+    struct PaletteHash {
+        uint64_t hash;
+        uint32_t frame;
+        uint32_t paletteChanges; // Palette mapping changes when the data was hashed
+    };
+    std::unordered_map<uint32_t, PaletteHash> paletteHashes;
     std::vector<GX2Texture*> updated;
     std::vector<GpuDraw> draws;
     uint32_t frameCount = 0;
@@ -761,6 +770,12 @@ void Gpu3DWiiU::freeTextures() {
         else
             it++;
     }
+    for (auto it = paletteHashes.begin(); it != paletteHashes.end();) {
+        if (frameCount - it->second.frame > 120)
+            it = paletteHashes.erase(it);
+        else
+            it++;
+    }
 
     // Size the pool once a game is running; finding malloc's free memory walks all its free blocks, which is slow
 #ifndef GPU_NO_TEXTURE_POOL
@@ -848,6 +863,7 @@ void Gpu3DWiiU::dropTextures() {
     }
     textures.clear();
     texelHashes.clear();
+    paletteHashes.clear();
     for (auto &sizes: pool) {
         for (GX2Texture *texture: sizes.second) {
             free(texture->surface.image);
@@ -904,7 +920,20 @@ GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon,
         texelHash = shared.hash;
         cached.bases = shared.bases;
     }
-    uint64_t paletteHash = renderer->hashTexture(polygon, true, cached.bases);
+    uint64_t paletteHash;
+    if (polygon->textureFmt == 5) {
+        paletteHash = renderer->hashTexture(polygon, true, cached.bases);
+    }
+    else {
+        // Other formats hash the palette by its address and the format's size alone
+        PaletteHash &shared = paletteHashes[polygon->paletteAddr | (polygon->textureFmt << 17)];
+        if (shared.frame == 0 || shared.paletteChanges != paletteChanges) {
+            shared.hash = renderer->hashTexture(polygon, true, cached.bases);
+            shared.paletteChanges = paletteChanges;
+        }
+        shared.frame = frameCount;
+        paletteHash = shared.hash;
+    }
     HB_ADD_TICKS(HB_GPU_TEX_HASH_US, hbHash);
     if (cached.texture && cached.texelHash == texelHash && cached.paletteHash == paletteHash) return cached.texture;
     cached.texelHash = texelHash;
