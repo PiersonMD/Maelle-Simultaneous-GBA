@@ -87,6 +87,7 @@ public:
     uint8_t getAlphaTestRef() { return alphaTestRef; }
     uint64_t hashTexture(_Polygon *polygon, bool palette, std::vector<uint16_t> &bases);
     bool textureBounds(_Polygon *polygon, int shift, int32_t bounds[4]);
+    void prepareSoftware();
     void getSpan(int line, int polygonIndex, Span &span);
     void decodeTexture(_Polygon *polygon, uint32_t *out, int pitch);
     uint32_t *hardwareLine(int line) { return allocBuffers() ? &framebuffer[0][line * 256 * 2] : nullptr; }

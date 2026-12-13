@@ -289,6 +289,51 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
     return lineData(line);
 }
 
+void Gpu3DRenderer::prepareSoftware() {
+    // Calculate the scanline bounds for each polygon
+    for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
+        polygonTop[i] = 192 * 2;
+        polygonBot[i] = 0 * 2;
+
+        _Polygon *polygon = &core->gpu3D.polygonsOut[i];
+        for (int j = 0; j < polygon->size; j++) {
+            Vertex *vertex = &core->gpu3D.verticesOut[polygon->vertices + j];
+            if (vertex->y < polygonTop[i]) polygonTop[i] = vertex->y;
+            if (vertex->y > polygonBot[i]) polygonBot[i] = vertex->y;
+        }
+
+        // Allow horizontal line polygons to be drawn
+        if (polygonTop[i] == polygonBot[i]) polygonBot[i]++;
+
+        // Keep high-res texture coordinates to the texels the DS would sample
+        int32_t *bounds = polygonTexBounds[i];
+        if (!textureBounds(polygon, resShift, bounds)) {
+            bounds[0] = bounds[1] = INT32_MIN;
+            bounds[2] = bounds[3] = INT32_MAX;
+        }
+    }
+
+    // List the polygons on each scanline in order, so drawing a scanline doesn't have to check every polygon
+    // Each scanline's list starts where the previous one ends, sized by counting the polygons on each scanline
+    int counts[192 * 2 + 1] = {};
+    int total = 0;
+    for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
+        int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * 2);
+        for (int j = top; j < bot; j++) counts[j]++;
+        total += std::max(bot - top, 0);
+    }
+    linePolygons.resize(total);
+    for (int j = 0, start = 0; j <= 192 * 2; j++) {
+        lineStarts[j] = start;
+        start += counts[j];
+        counts[j] = lineStarts[j];
+    }
+    for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
+        int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * 2);
+        for (int j = top; j < bot; j++) linePolygons[counts[j]++] = i;
+    }
+}
+
 void Gpu3DRenderer::drawScanline(int line) {
     if (line == 0) {
         // The geometry worker swaps the output buffers when it gets to the swap, so wait for it before reading them
@@ -344,28 +389,13 @@ void Gpu3DRenderer::drawScanline(int line) {
         }
 #endif
 
-        // Calculate the scanline bounds for each polygon
-        for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
-            polygonTop[i] = 192 * 2;
-            polygonBot[i] = 0 * 2;
-
-            _Polygon *polygon = &core->gpu3D.polygonsOut[i];
-            for (int j = 0; j < polygon->size; j++) {
-                Vertex *vertex = &core->gpu3D.verticesOut[polygon->vertices + j];
-                if (vertex->y < polygonTop[i]) polygonTop[i] = vertex->y;
-                if (vertex->y > polygonBot[i]) polygonBot[i] = vertex->y;
-            }
-
-            // Allow horizontal line polygons to be drawn
-            if (polygonTop[i] == polygonBot[i]) polygonBot[i]++;
-
-            // Keep high-res texture coordinates to the texels the DS would sample
-            int32_t *bounds = polygonTexBounds[i];
-            if (!textureBounds(polygon, resShift, bounds)) {
-                bounds[0] = bounds[1] = INT32_MIN;
-                bounds[2] = bounds[3] = INT32_MAX;
-            }
-        }
+        // Work out what drawing in software needs, which a hardware renderer works out for itself; debug builds that
+        // also draw dumped frames in software always need it
+        bool hardwareNext = hardware && Settings::hardware3D;
+#ifndef GPU_DUMP
+        if (!hardwareNext)
+#endif
+            prepareSoftware();
 
 #ifdef HEARTBEAT
         // Count which 3D features are used, to see what a renderer needs to support
@@ -379,26 +409,6 @@ void Gpu3DRenderer::drawScanline(int line) {
             if (polygon->mode == 3) HB_INC(polygon->id ? HB_3D_SHADOWS : HB_3D_SHADOW_MASKS);
         }
 #endif
-
-        // List the polygons on each scanline in order, so drawing a scanline doesn't have to check every polygon
-        // Each scanline's list starts where the previous one ends, sized by counting the polygons on each scanline
-        int counts[192 * 2 + 1] = {};
-        int total = 0;
-        for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
-            int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * 2);
-            for (int j = top; j < bot; j++) counts[j]++;
-            total += std::max(bot - top, 0);
-        }
-        linePolygons.resize(total);
-        for (int j = 0, start = 0; j <= 192 * 2; j++) {
-            lineStarts[j] = start;
-            start += counts[j];
-            counts[j] = lineStarts[j];
-        }
-        for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
-            int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * 2);
-            for (int j = top; j < bot; j++) linePolygons[counts[j]++] = i;
-        }
 
         // Update the resolution shift for the next frame
         resShift = Settings::highRes3D;
@@ -420,7 +430,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         HB_TIMER(hbWait);
         finishHardwareFrame();
         HB_ADD_US(HB_EMU_3D_WAIT_US, hbWait);
-        hardwareFrame = hardware && Settings::hardware3D;
+        hardwareFrame = hardwareNext;
         if (hardwareFrame) {
             activeThreads = 0;
             hardwareLines = 192 << resShift;
