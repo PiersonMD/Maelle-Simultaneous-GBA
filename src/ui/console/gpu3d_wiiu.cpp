@@ -1939,6 +1939,22 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     maxY = std::max<int>(maxY, v.y);
                 }
                 large = std::max(maxX - minX, maxY - minY) >= (8 << shift);
+
+                // A parallelogram with the same W at every corner, whose texture coordinates and colors follow one
+                // mapping across it, has no crease to score: its diagonals' middles are where the DS's rows put them,
+                // within rounding (under 0.01 texels in 2 million random ones, against the 0.125 limit). Sprites drawn
+                // with 3D are mostly these, like the ~1,000 tiles of Bowser's Inside Story's scenes as Bowser
+                if (large && polygon->size == 4) {
+                    Vertex &a = vertex(0), &b = vertex(1), &c = vertex(2), &d = vertex(3);
+                    auto level = [](uint32_t color, int shift) { return int((color >> shift) & 0x3F); };
+                    bool affine = a.w == b.w && a.w == c.w && a.w == d.w &&
+                        a.x + c.x == b.x + d.x && a.y + c.y == b.y + d.y && a.s + c.s == b.s + d.s &&
+                        a.t + c.t == b.t + d.t;
+                    for (int shiftC = 0; affine && shiftC < 18; shiftC += 6)
+                        affine = level(a.color, shiftC) + level(c.color, shiftC) == level(b.color, shiftC) +
+                            level(d.color, shiftC);
+                    if (affine) large = false;
+                }
             }
             if (large) {
                 float score[10];
