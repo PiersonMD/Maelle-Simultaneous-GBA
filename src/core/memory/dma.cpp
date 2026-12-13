@@ -93,6 +93,23 @@ void Dma::transfer(int channel) {
         LOG_INFO("ARM%d DMA channel %d transferring %d words from 0x%X to 0x%X in mode %d\n",
             cpu ? 7 : 9, channel, wordCounts[channel], srcAddrs[channel], dstAddrs[channel], mode);
         for (unsigned int i = 0; i < wordCounts[channel]; i++) {
+            // Copy runs of words between incrementing addresses within mapped pages at once, as games copy whole frames
+            // between VRAM and main RAM; overlapping runs are left to the words, since copying forward one at a time can
+            // repeat data
+            if (!limit && srcAddrCnt == 0 && (dstAddrCnt == 0 || dstAddrCnt == 3) && !((srcAddrs[channel] | dstAddrs[channel]) & 0x3)) {
+                uint32_t run = std::min<uint32_t>(wordCounts[channel] - i, std::min(0x1000 - (srcAddrs[channel] & 0xFFF),
+                    0x1000 - (dstAddrs[channel] & 0xFFF)) >> 2);
+                const uint8_t *src = core->memory.getReadPtr(cpu, srcAddrs[channel], false);
+                uint8_t *dst = core->memory.getWritePtr(cpu, dstAddrs[channel], false);
+                if (run > 1 && src && dst && (src + run * 4 <= dst || dst + run * 4 <= src)) {
+                    memcpy(dst, src, run * 4);
+                    srcAddrs[channel] += run * 4;
+                    dstAddrs[channel] += run * 4;
+                    i += run - 1;
+                    continue;
+                }
+            }
+
             // Transfer a word, sending it straight to the 3D engine if it's for the GXFIFO
             uint32_t value = core->memory.read<uint32_t>(cpu, srcAddrs[channel], false);
             if (!cpu && (dstAddrs[channel] & ~0x3F) == 0x4000400)
