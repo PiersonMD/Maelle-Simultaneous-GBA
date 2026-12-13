@@ -746,6 +746,7 @@ int main(int argc, char **argv) {
         else if (arg == "highres") highRes = true; // Software 3D at twice the resolution, as high-res 3D draws
         else if (arg == "audio") audio = true; // Mix the sound, and print a hash of it after the memory
         else if (arg == "vramstress") stress = true; // Only run the VRAM test, see vramStress
+        else if (arg == "selftest") Jit::testing = true; // Compiled code checks every instruction, as the console self-test
         else if (arg == "exact") exactCount = true; // Count the PowerPC instructions one by one, which is much slower
         else if (arg.rfind("press=", 0) == 0) press = atoi(arg.c_str() + 6);
         else if (arg.rfind("start=", 0) == 0) startKey = atoi(arg.c_str() + 6);

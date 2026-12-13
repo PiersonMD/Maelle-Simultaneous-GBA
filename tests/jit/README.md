@@ -99,6 +99,8 @@ way is compared with the first. Options are:
 - `romtest=file` to run `tests/rom`'s ROM, saving its results there and stopping when it's done; it needs the registers the
   ROM talks to, so build with `JIT_TEST_CFLAGS=-DROM_TEST`. The frames differ from run to run, since the ROM times itself
   with the real clock, so compare the `C` and `S` lines of the files instead
+- `selftest` to have generated code check for events after every instruction, as the console's JIT self-test does; with
+  `fast`, runs with generated code then have to match the interpreter's, as with exact timing
 - `exact` to count the PowerPC instructions generated code runs one by one. The count is otherwise taken from the size of
   each piece of code entered, which is quick but misses how much of it ran, so it's only good for comparing like with like;
   this is many times slower
@@ -196,7 +198,18 @@ Mario Kart DS in a race (`press=40`, 2500 frames) and Pokemon Black (`press=37`,
 in billions, with the same frames; Pokemon's main RAM differed, probably from the new cartridge chip ID.
 
 Fast timing lets generated code count cycles in batches, so its runs differ from the interpreter's by design; it can still be
-run alone to see that a game works. With exact timing, any difference is a bug.
+run alone to see that a game works. With exact timing, any difference is a bug, and so is any with fast timing and
+`selftest`, which makes generated code check after every instruction like the interpreter; the run loop's other fast-timing
+rules, like how long the ARM9 runs ahead of the ARM7, still apply. Before a release, run that over every ROM there is:
+
+```
+tests/jit/selftest.sh <folder of .nds ROMs> <folder with the system files> [frames, 1500] [workers, 8]
+```
+
+It runs each ROM in DS and in DSi mode with `fast selftest frameskip=5 press=60`, as the console's self-test does, prints
+each result and fails if any run parts or doesn't finish, with the logs in `$TMPDIR/maelle-jit-test-selftest`. Sweeps
+compared only exact timing with the interpreter until 794a6eb, which is how a fast-timing difference in 41 of 62 ROMs went
+unnoticed in v2.0; 62 ROMs take about 10 minutes on 8 workers.
 
 Fast timing is also what lets generated code leave out flags, since they can only go unread between the instructions of a
 batch. `--modes "native clear set"` with `fast` checks that on a whole game: all three should match frame for frame and in
