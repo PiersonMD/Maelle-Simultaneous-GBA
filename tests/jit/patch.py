@@ -231,22 +231,24 @@ MUTATIONS = [
     ('toThumb ? ((callTarget & ~0x1) | 1) : (callTarget & ~0x3), nullptr', '(callTarget & ~0x1) | 1, nullptr'), # 104: BLX after its first half links to THUMB code
     ('        e.loadConst(6, pc - 1);\n        writeReg(e, 6, 14);\n        if (!(op & BIT(12))) { // BLX to ARM', '        e.loadConst(6, pc + 1);\n        writeReg(e, 6, 14);\n        if (!(op & BIT(12))) { // BLX to ARM'), # 105: A THUMB call after its first half returns 2 too far
     ('e.call((op & BIT(22)) ? codeMultiplyCycles : codeMultiplyCyclesUnsigned);', 'e.call(codeMultiplyCycles);'), # 106: UMULL and UMLAL on the ARM7 take SMULL's timing, finishing early when the top bytes are all ones
+    ('{ 3, 4, 1 }, { 3, 4, 0 }, { 1, 4, 0 }', '{ 3, 4, 1 }, { 3, 4, 1 }, { 1, 4, 0 }'), # 107: A compare fused with LO branches like HS
+    ('if (skip == fused[cond].skip) e.cror(', 'if (skip != fused[cond].skip) e.cror('), # 108: Entering at a fused condition sets cr1 the wrong way
 ]
 # Bugs in the interpreter, which only the reference suite can see if the JIT has no native code for them
 INTERPRETER_MUTATIONS = [
-    ('arm/interpreter_alu.cpp', 'cpsr = (cpsr & ~0xF0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&', 'cpsr = (cpsr & ~0xC0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&'), # 107: RSCS can't clear C or V
-    ('arm/interpreter_alu.cpp', ' | ((*op0 <= 0) << 29) |\n        ((op2 & *op0 & BIT(31)) >> 3);', ' | ((*op0 <= 0) << 29);'), # 108: NEG always clears V
-    ('arm/interpreter_transfer.cpp', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[(~opcode & BIT(15)) >> 11];', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[0];'), # 109: LDM with S doesn't use user registers
-    ('arm/interpreter_transfer.cpp', 'if ((opcode & BIT(16)) && (cpsr & 0x1F) != 0x10)\n        setCpsr', 'if (opcode & BIT(16))\n        setCpsr'), # 110: User mode MSR changes control bits
-    ('arm/interpreter_transfer.cpp', '    if (spsr) setCpsr(*spsr);\n    flushPipeline();', '    if (spsr) setCpsr(*spsr);\n    cpsr |= (*registers[15] & !arm7) << 5;\n    flushPipeline();'), # 111: LDM with S takes THUMB from the PC
+    ('arm/interpreter_alu.cpp', 'cpsr = (cpsr & ~0xF0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&', 'cpsr = (cpsr & ~0xC0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&'), # 109: RSCS can't clear C or V
+    ('arm/interpreter_alu.cpp', ' | ((*op0 <= 0) << 29) |\n        ((op2 & *op0 & BIT(31)) >> 3);', ' | ((*op0 <= 0) << 29);'), # 110: NEG always clears V
+    ('arm/interpreter_transfer.cpp', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[(~opcode & BIT(15)) >> 11];', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[0];'), # 111: LDM with S doesn't use user registers
+    ('arm/interpreter_transfer.cpp', 'if ((opcode & BIT(16)) && (cpsr & 0x1F) != 0x10)\n        setCpsr', 'if (opcode & BIT(16))\n        setCpsr'), # 112: User mode MSR changes control bits
+    ('arm/interpreter_transfer.cpp', '    if (spsr) setCpsr(*spsr);\n    flushPipeline();', '    if (spsr) setCpsr(*spsr);\n    cpsr |= (*registers[15] & !arm7) << 5;\n    flushPipeline();'), # 113: LDM with S takes THUMB from the PC
 ]
 # Bugs only a game.sh option can see, numbered after those and left out of mutate.sh, which runs the cases above
 GAME_MUTATIONS = [
-    ('memory/memory.cpp', '        if (uint8_t *mapping = *(uint8_t *volatile*)&mappings[m])\n            value |= readLsb<T>(&mapping[address]);', '        value |= readLsb<T>(&mappings[m][address]);'), # game 112: a VRAM read follows a missing pointer, for vramstress
-    ('io/spu.cpp', 'adpcmDiffs[index][data] = (data & 8) ? diff : -diff;', 'adpcmDiffs[index][data] = (data & 8) ? -diff : diff;'), # game 113: ADPCM has its sign backwards, for audio; generated code and the interpreter share it, so compare with a run without it
-    ('io/spu.cpp', 'float fraction = ringPosition - index;', 'float fraction = 0;'), # game 114: the ring's output doesn't interpolate, for ring; compare with a run without it too
-    ('arm/jit_ppc.cpp', '        codePtr = chunkStart(i);\n        listStubs.clear();\n', '        codePtr = chunkStart(i);\n'), # game 115: routines for lists are shared across chunks, which are reused under them; run with JIT_CODEGEN_SIZE=0x200000
-    ('arm/jit.cpp', '        entry->entryHost = nullptr;\n        retire(entry);\n', '        entry->entryHost = nullptr;\n'), # game 116: entry points stay when the block they jump into goes, so its chunk is reused under them; same size
+    ('memory/memory.cpp', '        if (uint8_t *mapping = *(uint8_t *volatile*)&mappings[m])\n            value |= readLsb<T>(&mapping[address]);', '        value |= readLsb<T>(&mappings[m][address]);'), # game 114: a VRAM read follows a missing pointer, for vramstress
+    ('io/spu.cpp', 'adpcmDiffs[index][data] = (data & 8) ? diff : -diff;', 'adpcmDiffs[index][data] = (data & 8) ? -diff : diff;'), # game 115: ADPCM has its sign backwards, for audio; generated code and the interpreter share it, so compare with a run without it
+    ('io/spu.cpp', 'float fraction = ringPosition - index;', 'float fraction = 0;'), # game 116: the ring's output doesn't interpolate, for ring; compare with a run without it too
+    ('arm/jit_ppc.cpp', '        codePtr = chunkStart(i);\n        listStubs.clear();\n', '        codePtr = chunkStart(i);\n'), # game 117: routines for lists are shared across chunks, which are reused under them; run with JIT_CODEGEN_SIZE=0x200000
+    ('arm/jit.cpp', '        entry->entryHost = nullptr;\n        retire(entry);\n', '        entry->entryHost = nullptr;\n'), # game 118: entry points stay when the block they jump into goes, so its chunk is reused under them; same size
 ]
 if plant:
     text = open(path).read()

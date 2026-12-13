@@ -127,8 +127,11 @@ public:
     }
     void mr(int ra, int rs) { or_(ra, rs, rs); }
     void lbzx(int rt, int ra, int rb) { x(rt, ra, rb, 87); }
-    void cmpw(int ra, int rb) { x(0, ra, rb, 0); }
-    void cmplw(int ra, int rb) { x(0, ra, rb, 32); }
+    void cmpw(int ra, int rb, int cr = 0) { x(cr << 2, ra, rb, 0); }
+    void cmplw(int ra, int rb, int cr = 0) { x(cr << 2, ra, rb, 32); }
+    void cmpwiCr(int cr, int ra, int32_t si) { d(11, cr << 2, ra, si); }
+    void cror(int bt, int ba, int bb) { emit((19 << 26) | (bt << 21) | (ba << 16) | (bb << 11) | (449 << 1)); }
+    void crnor(int bt, int ba, int bb) { emit((19 << 26) | (bt << 21) | (ba << 16) | (bb << 11) | (33 << 1)); }
     void rlwinm(int ra, int rs, int sh, int mb, int me) {
         emit((21 << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1));
     }
@@ -1484,8 +1487,78 @@ uint32_t Jit::armOpcode(JitBlock *block, size_t i) {
     return block->thumb ? thumbToArm(op) : op;
 }
 
+// How a compare fused with the condition after it leaves cr1, for each condition: what's compared (0 for none, 1 for
+// the result with 0, 2 for the operands signed, 3 unsigned), the bit of cr1 that's tested, and its value for a skip
+static const struct { uint8_t kind, bit, skip; } fused[16] = {
+    { 1, 6, 0 }, { 1, 6, 1 }, { 3, 4, 1 }, { 3, 4, 0 }, { 1, 4, 0 }, { 1, 4, 1 }, { 0, 0, 0 }, { 0, 0, 0 }, // EQ-VC
+    { 3, 5, 0 }, { 3, 5, 1 }, { 2, 4, 1 }, { 2, 4, 0 }, { 2, 5, 0 }, { 2, 5, 1 }, { 0, 0, 0 }, { 0, 0, 0 } // HI-NV
+};
+
+// The bit of cr0 that a condition's routine leaves, and its value when the condition fails, as condSkip branches
+static void condBit(uint32_t cond, int &bit, int &skip) {
+    bool odd = cond & 1;
+    if (cond < 8) { bit = 2; skip = !odd; }
+    else if (cond < 10) { bit = 2; skip = odd; }
+    else { bit = 0; skip = !odd; }
+}
+
+void Jit::fuseCompare(PpcEmitter &e, uint32_t op) {
+    // A compare, subtraction or logical operation with flags that's straight before an instruction with a condition,
+    // with nothing in between that changes cr1, also compares in cr1 for that condition, so it doesn't need the
+    // routine that reads the flags back; the flags are still worked out as before. The operands are in r3 and r4, and
+    // the result in r5
+    JitBlock *block = genBlock;
+    size_t i = genIndex;
+    fusedIndex = -1;
+    if (!block || i + 1 >= block->instrs.size() || (armOpcode(block, i) >> 28) != 0xE || !(op & BIT(20))) return;
+    if (!batched(block, i) || !(batched(block, i + 1) || endsRun(block, i + 1))) return;
+    uint32_t address;
+    if (fetchLines(block, i + 1, false, address)) return;
+    uint32_t raw = block->instrs[i + 1].opcode, cond;
+    if (block->thumb) {
+        if ((raw & 0xF000) == 0xD000 && thumbBranch(raw, arm7)) cond = (raw >> 8) & 0xF;
+        else cond = armOpcode(block, i + 1) >> 28;
+    }
+    else {
+        cond = raw >> 28;
+    }
+    if (cond >= 0xE || !fused[cond].kind) return;
+    uint32_t opc = (op >> 21) & 0xF, rd = (op >> 12) & 0xF;
+    bool subtract = opc == 0x2 || opc == 0xA, logical = (opc <= 1) || (opc >= 8 && opc <= 9) || opc >= 12;
+    if (rd == 15 && opc != 0xA && opc != 0x8 && opc != 0x9) return;
+    if (fused[cond].kind == 1 ? !(subtract || logical) : !subtract) return;
+    if (fused[cond].kind == 1) e.cmpwiCr(1, 5, 0);
+    else if (fused[cond].kind == 2) e.cmpw(3, 4, 1);
+    else e.cmplw(3, 4, 1);
+    fusedIndex = i + 1;
+}
+
+void Jit::emitFusedEntries(PpcEmitter &e, JitBlock *block) {
+    // Code entering the block at an instruction whose condition uses a compare in cr1 sets that from the flags first
+    for (size_t k = 0; k < fusedEntries.size(); k++) {
+        size_t index = fusedEntries[k].first;
+        uint32_t cond = fusedEntries[k].second;
+        uint32_t offset = (uint8_t*)e.here() - codePtr;
+        int bit, skip;
+        condBit(cond, bit, skip);
+        e.call(codeCond[cond >> 1]);
+        if (skip == fused[cond].skip) e.cror(fused[cond].bit, bit, bit);
+        else e.crnor(fused[cond].bit, bit, bit);
+        e.b(codePtr + block->entries[index]);
+        block->entries[index] = offset;
+    }
+    fusedEntries.clear();
+}
+
 uint32_t *Jit::condSkip(PpcEmitter &e, uint32_t cond) {
     // Check an ARM condition and branch if it fails, returning the branch to patch to where that goes
+    if (fusedIndex >= 0 && size_t(fusedIndex) == genIndex) {
+        fusedIndex = -1;
+        fusedEntries.push_back({ genIndex, cond });
+        uint32_t *skip = e.here();
+        e.bc(fused[cond].skip ? 12 : 4, fused[cond].bit, nullptr);
+        return skip;
+    }
     e.call(codeCond[cond >> 1]);
     uint32_t *skip = e.here();
     bool odd = cond & 1;
@@ -1650,6 +1723,8 @@ void Jit::emitAlu(PpcEmitter &e, uint32_t op, uint32_t pc) {
         case 0xE: e.andc(5, 3, 4); break; // BIC
         case 0xF: e.nor(5, 4, 4); break; // MVN
     }
+
+    fuseCompare(e, op);
 
     // Set flags with a shared routine, except for arithmetic that's only needed for its carry, as between the words of
     // a longer addition, which just copies the host's; nothing sets the carry without N and Z, so logical operations
@@ -2462,6 +2537,9 @@ void Jit::emitInstr(PpcEmitter &e, JitBlock *block, size_t i, uint32_t pc, bool 
     // Instructions in a run don't use it until the check at the end, so they leave stepping until then
     uint32_t raw = block->instrs[i].opcode, op = armOpcode(block, i);
     flagsLive = liveFlags[i];
+    genBlock = block;
+    genIndex = i;
+    if (fusedIndex >= 0 && size_t(fusedIndex) != i) fusedIndex = -1;
     if (!batched(block, i)) stepPc(e);
 
     // A jump to somewhere in its own line of code doesn't need the code cache checked for it
@@ -2702,7 +2780,7 @@ void *Jit::generate(JitBlock *block) {
     if (!codeArea) return nullptr;
 
     // Make sure there's room for the block, starting over if the area is full
-    size_t maxSize = block->instrs.size() * MAX_INSTR_WORDS * 4 * (block->guard ? 2 : 1) + (block->guard ? 128 : 16) + FETCH_SIZE;
+    size_t maxSize = block->instrs.size() * (MAX_INSTR_WORDS * 4 * (block->guard ? 2 : 1) + 16) + (block->guard ? 128 : 16) + FETCH_SIZE;
     if (!reserve(maxSize)) return nullptr;
     // The codegen area can only be touched from its core; blocks use the portable executor otherwise
     JS_START(writableStart);
@@ -2727,6 +2805,8 @@ void *Jit::generate(JitBlock *block) {
     block->links.clear();
     block->links.reserve(4);
     fetchPaths.clear();
+    fusedEntries.clear();
+    fusedIndex = -1;
     listCalls.clear();
     if (codePtr == codeStart) listStubs.clear(); // The area started over, so the routines are gone
     bool ok = true;
@@ -2804,6 +2884,9 @@ void *Jit::generate(JitBlock *block) {
     // Continue to whatever block comes next
     e.b(codeDispatch);
     emitFetchPaths(e);
+    emitFusedEntries(e, block);
+    genBlock = nullptr;
+    fusedIndex = -1;
     emitListStubs(e, ok);
     flagsLive = FLAG_ALL;
     JS_ADD(JS_EMIT, emitStart);

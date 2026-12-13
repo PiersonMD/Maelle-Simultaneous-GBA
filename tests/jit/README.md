@@ -93,8 +93,8 @@ way is compared with the first. Options are:
   runs with it aren't expected to match each other
 - `worker3d` to execute geometry commands on a worker thread, as the console does, instead of as they're taken from the FIFO
 - `vramstress` to run only a test of VRAM reads from another thread during VRAM bank changes, which ignores the frame count
-  and exits as soon as it's done, or crashes if a read can follow a mapping that's only partly there. Planted bug 112 removes
-  what stops that, so `--mutate 112` with this option should crash; `mutate.sh` doesn't run it, since it runs the cases above. Planted bug 113 breaks ADPCM sound for both the interpreter and generated code, so check it by comparing an `audio` run against one without it, and planted bug 114 stops the ring's output from
+  and exits as soon as it's done, or crashes if a read can follow a mapping that's only partly there. Planted bug 114 removes
+  what stops that, so `--mutate 114` with this option should crash; `mutate.sh` doesn't run it, since it runs the cases above. Planted bug 115 breaks ADPCM sound for both the interpreter and generated code, so check it by comparing an `audio` run against one without it, and planted bug 116 stops the ring's output from
   interpolating, which only `ring`'s hash shows, the same way
 - `romtest=file` to run `tests/rom`'s ROM, saving its results there and stopping when it's done; it needs the registers the
   ROM talks to, so build with `JIT_TEST_CFLAGS=-DROM_TEST`. The frames differ from run to run, since the ROM times itself
@@ -143,7 +143,7 @@ It builds in `$TMPDIR/maelle-jit-test-game`, and leaves each run's output in a `
 Set `JIT_CODEGEN_SIZE` to give the JITs a smaller codegen area than the console's 32MB, like `0x200000`, so a game fills it
 within seconds: generated code then goes into chunks of the area freed by retired blocks, and chunks still holding blocks are
 emptied to make room, all the time, which a normal run only reaches after many minutes. The ARM9 gets three quarters of it.
-Planted bugs 115 and 116 break how chunks are shared, and are caught this way, with `interp native` on Pokémon Black 2 walking
+Planted bugs 117 and 118 break how chunks are shared, and are caught this way, with `interp native` on Pokémon Black 2 walking
 in and out of a building or Mario Kart DS with `press=40`; `mutate.sh` doesn't run them.
 
 ### As the console builds it

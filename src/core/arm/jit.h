@@ -264,6 +264,11 @@ private:
     void *codePost[3][2] = {}, *codeSlowPost[2] = {}; // Indexed by how cycles are halved, then storing the PC
     void *codeFetch[2] = {}; // Fetching a line into the ARM9's code cache, with a second for when it might be there already
     std::vector<JitFetch> fetchPaths; // Fetches to generate after the code being generated
+    // A compare whose result is also in cr1 for the condition of the instruction after it, see fuseCompare
+    JitBlock *genBlock = nullptr;
+    size_t genIndex = 0;
+    int fusedIndex = -1; // The instruction that uses cr1, or -1
+    std::vector<std::pair<size_t, uint32_t>> fusedEntries; // Those instructions and their conditions, for entry points
     std::vector<JitListCall> listCalls; // Calls to point at their routines after the code being generated
     std::vector<uint32_t*> patchedSites; // Jumps patched when linking the code being generated, kept to save allocating
     std::unordered_map<uint32_t, void*> listStubs; // Routines for block loads and stores made since the area started over
@@ -337,6 +342,8 @@ private:
     void emitMath(PpcEmitter &e, bool load, int size);
     bool emitNative(PpcEmitter &e, uint32_t op, uint32_t pc);
     uint32_t *condSkip(PpcEmitter &e, uint32_t cond);
+    void fuseCompare(PpcEmitter &e, uint32_t op);
+    void emitFusedEntries(PpcEmitter &e, JitBlock *block);
     uint32_t armOpcode(JitBlock *block, size_t i);
     void findLiveFlags(JitBlock *block);
     bool batched(JitBlock *block, size_t i);
