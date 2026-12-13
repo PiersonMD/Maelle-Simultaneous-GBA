@@ -1,6 +1,6 @@
 #!/bin/bash
 # Plays on from a Maelle state in melonDS as well as in Maelle, saving both's screens to compare, see README.md
-# Usage: melonds.sh <DS ROM> <folder with the system files> <state> <frames> [press=N] [keys=frame:key,...] [from=N] [to=N] [boot=N]
+# Usage: melonds.sh <DS ROM> <folder with the system files> <state> <frames> [press=N] [keys=frame:key,...] [taps=frame:x:y,...] [from=N] [to=N] [boot=N]
 set -e
 here=$(cd "$(dirname "$0")"; pwd)
 [ $# -ge 4 ] || { sed -n 3p "$0"; exit 1; }
@@ -9,7 +9,7 @@ frames=$4; shift 4
 input=(); range=(); boot=()
 for arg in "$@"; do
     case $arg in
-        press=*|keys=*) input+=("$arg") ;;
+        press=*|keys=*|taps=*) input+=("$arg") ;;
         from=*|to=*) range+=("$arg") ;;
         boot=*) boot+=("$arg") ;;
         *) echo "unknown option $arg"; exit 1 ;;

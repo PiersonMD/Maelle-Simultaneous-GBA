@@ -34,7 +34,9 @@
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
+#include <array>
 #include <string>
+#include <array>
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -293,7 +295,7 @@ static void applyDump(NDS &nds, Reader &r) {
 int main(int argc, char **argv) {
     if (argc < 5) {
         printf("Usage: driver <folder with bios9.bin, bios7.bin, firmware.bin> <ROM> <dump> <frames> [boot=N] [press=N] "
-            "[keys=frame:key,...] [ppm=folder] [from=N] [to=N]\n");
+            "[keys=frame:key,...] [taps=frame:x:y,...] [ppm=folder] [from=N] [to=N]\n");
         return 1;
     }
     std::string sys = argv[1];
@@ -303,6 +305,7 @@ int main(int argc, char **argv) {
     int frames = atoi(argv[4]), boot = 300, press = 0, from = 0, to = 1 << 30;
     std::string ppm;
     std::vector<std::pair<int, int>> keys; // Frame and key to press then, for 2 frames, numbered like KEYINPUT's bits
+    std::vector<std::array<int, 3>> taps; // Frame and bottom screen position to touch then, for 8 frames
     for (int i = 5; i < argc; i++) {
         std::string arg = argv[i];
         if (arg.rfind("boot=", 0) == 0) boot = atoi(arg.c_str() + 5);
@@ -315,6 +318,15 @@ int main(int argc, char **argv) {
                 size_t end = arg.find(',', at);
                 std::string pair = arg.substr(at, end == std::string::npos ? std::string::npos : end - at);
                 keys.push_back({ atoi(pair.c_str()), atoi(pair.c_str() + pair.find(':') + 1) });
+                at = (end == std::string::npos) ? arg.size() : end + 1;
+            }
+        }
+        else if (arg.rfind("taps=", 0) == 0) {
+            for (size_t at = 5; at < arg.size();) {
+                size_t end = arg.find(',', at);
+                std::string tap = arg.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                size_t c1 = tap.find(':'), c2 = tap.find(':', c1 + 1);
+                taps.push_back({ atoi(tap.c_str()), atoi(tap.c_str() + c1 + 1), atoi(tap.c_str() + c2 + 1) });
                 at = (end == std::string::npos) ? arg.size() : end + 1;
             }
         }
@@ -353,6 +365,12 @@ int main(int argc, char **argv) {
             if (i == k.first + 2) held &= ~(1 << k.second);
         }
         nds->SetKeyMask(~held & 0xFFF);
+        // Touches as the harness makes them: a tap holds the screen for 8 frames, and a later tap takes over
+        const std::array<int, 3> *touch = nullptr;
+        for (auto &t: taps)
+            if (i >= t[0] && i < t[0] + 8) touch = &t;
+        if (touch) nds->TouchScreen((*touch)[1], (*touch)[2]);
+        else nds->ReleaseScreen();
         nds->RunFrame();
         if (!ppm.empty() && i >= from && i <= to) savePpm(*nds, ppm + "/" + std::to_string(i) + ".ppm");
     }

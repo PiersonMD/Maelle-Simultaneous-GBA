@@ -5,11 +5,12 @@ makes from one the game makes itself. melonDS can't load Maelle's states, so the
 machine as it is then, and a small program around melonDS's core boots the game, puts that machine in place and carries on.
 
 ```
-melonds.sh <DS ROM> <folder with the system files> <state> <frames> [press=N] [keys=frame:key,...] [from=N] [to=N] [boot=N]
+melonds.sh <DS ROM> <folder with the system files> <state> <frames> [press=N] [keys=frame:key,...] [taps=frame:x:y,...]
+    [from=N] [to=N] [boot=N]
 ```
 
 The folder needs `bios9.bin`, `bios7.bin` and `firmware.bin`, the ones the state was made with. The state can be one from the
-console, as `statefile=` takes them in `tests/jit`. `press=` and `keys=` give both the same inputs, counted the same way as
+console, as `statefile=` takes them in `tests/jit`. `press=`, `keys=` and `taps=` give both the same inputs, counted the same way as
 in `tests/jit/game.sh`, from frame 1, which is when the state loads. `from=` and `to=` choose the frames whose screens are
 kept, both screens as one 256x384 PPM per frame, named by frame, in `maelle-melonds-run/maelle` and `maelle-melonds-run/melonds`
 in `$TMPDIR`. `boot=` is how many frames melonDS runs the game from the start before taking over, 300 by default.
