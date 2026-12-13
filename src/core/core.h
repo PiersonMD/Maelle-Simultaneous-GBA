@@ -258,7 +258,9 @@ public:
     static const uint32_t SYNC_SLICE = 128;
     static const uint32_t SYNC_WINDOW = 2048;
     uint32_t syncEnd = 0;
-    uint32_t sliceSize() const { return int32_t(syncEnd - globalCycles) > 0 ? SYNC_SLICE : FAST_SLICE; }
+    // The size goes by the ARM7's cycles, which stay put while the ARM9 runs ahead, so a slice keeps the size it started
+    // with; the interpreter's run loop works the limit out before each instruction, but compiled code only once a slice
+    uint32_t sliceSize() const { return int32_t(syncEnd - interpreter[1].cycles) > 0 ? SYNC_SLICE : FAST_SLICE; }
 
     // Compiled ARM7 code stops before reaching this, which is just before the ARM9 is due
     uint32_t arm7Limit = 0;

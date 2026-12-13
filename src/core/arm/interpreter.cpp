@@ -410,8 +410,13 @@ void Interpreter::unhalt(int bit) {
 void Interpreter::sendInterrupt(int bit) {
     // Set the interrupt's request bit
     irf |= BITL(bit);
-    if (arm7 && (bit == 0 || bit == 18) && (ie & BITL(bit))) // V-blank, IPC receive FIFO not empty
+    if (arm7 && (bit == 0 || bit == 18) && (ie & BITL(bit))) { // V-blank, IPC receive FIFO not empty
         core->syncEnd = core->globalCycles + Core::SYNC_WINDOW;
+        // The ARM9 can raise the FIFO one in the middle of its slice, which compiled code wouldn't see until its next
+        // slice, so cut the slice short here as the interpreter's run loop would before its next instruction
+        uint32_t limit = core->interpreter[1].cycles + Core::SYNC_SLICE;
+        if (int32_t(limit - core->sliceLimit) < 0) core->sliceLimit = limit;
+    }
 
     // Trigger an interrupt if the conditions are met, or unhalt the CPU even if interrupts are disabled
     // The ARM9 additionally needs IME to be set for it to unhalt, but the ARM7 doesn't care, and it ends a wait on
