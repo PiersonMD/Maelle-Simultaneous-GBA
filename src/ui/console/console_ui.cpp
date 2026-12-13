@@ -639,22 +639,36 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
                 }
             }
         }
-        if (FrameCapture::state.load() == 1 && FrameCapture::emuFrame >= FrameCapture::firstFrame + FrameCapture::FRAMES + 6)
+        if (FrameCapture::state.load() == 1 && FrameCapture::stopFrame && FrameCapture::emuFrame >= FrameCapture::stopFrame)
             FrameCapture::state.store(2);
         if (FrameCapture::state.load() == 2) {
             {
+                // Write the ring oldest first; the last few frames before the stop may not have reached the UI yet
+                int count = FrameCapture::count;
+                FrameCapture::firstFrame = FrameCapture::stopFrame - count;
                 std::lock_guard<FileLock> fileGuard(fileLock());
                 if (FILE *file = fopen((Settings::basePath + "/capture.bin").c_str(), "wb")) {
-                    uint32_t header[] = { 0x4E434150, (uint32_t)FrameCapture::FRAMES, FrameCapture::firstFrame,
+                    uint32_t header[] = { 0x4E434150, (uint32_t)count, FrameCapture::firstFrame,
                         (uint32_t)sizeof(FrameCapture::Frame), (uint32_t)FrameCapture::RENDERS, (uint32_t)sizeof(FrameCapture::Render) };
                     fwrite(header, sizeof(header), 1, file);
-                    fwrite(FrameCapture::frames, sizeof(FrameCapture::Frame), FrameCapture::FRAMES, file);
+                    for (int i = 0; i < count; i++)
+                        fwrite(&FrameCapture::frames[(FrameCapture::firstFrame + i) % count], sizeof(FrameCapture::Frame), 1, file);
                     fwrite(FrameCapture::renders, sizeof(FrameCapture::Render), FrameCapture::RENDERS, file);
                     fclose(file);
                 }
+                // The 3D frames' polygons and vertices go in a file of their own, after a header of the magic, how
+                // many there are, each one's size and the sizes of a polygon and a vertex
+                if (FrameCapture::snaps) {
+                    if (FILE *file = fopen((Settings::basePath + "/capturepolys.bin").c_str(), "wb")) {
+                        uint32_t header[] = { 0x504F4C59, (uint32_t)FrameCapture::SNAPS, (uint32_t)FrameCapture::snapBytes,
+                            (uint32_t)sizeof(_Polygon), (uint32_t)sizeof(Vertex) };
+                        fwrite(header, sizeof(header), 1, file);
+                        fwrite(FrameCapture::snaps, FrameCapture::snapBytes, FrameCapture::SNAPS, file);
+                        fclose(file);
+                    }
+                }
             }
-            delete[] FrameCapture::frames;
-            FrameCapture::frames = nullptr;
+            FrameCapture::written++;
             FrameCapture::state.store(3);
         }
 #endif
@@ -841,9 +855,11 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
 
 #ifdef FRAME_CAPTURE
         // Show how frame capture is going
-        static const char *captureStates[] = { "Frame capture: hold ZL + ZR + Y", "Capturing frames...",
-            "Writing capture...", "Capture written to capture.bin" };
-        drawString(captureStates[FrameCapture::state.load()], SCALE(5), SCALE(48), SCALE(36));
+        static const char *captureStates[] = { "Frame capture: not enough memory", "Recording: ZL + ZR + Y keeps the last frames",
+            "Writing capture...", "Capture written to capture.bin, ZL + ZR + Y to record again" };
+        drawString(std::string(captureStates[FrameCapture::state.load()]) + " (" + std::to_string(FrameCapture::count) +
+            " frames, " + (FrameCapture::snaps ? "polygons, " : "no polygons, ") + std::to_string(FrameCapture::written) +
+            " written)", SCALE(5), SCALE(48), SCALE(36));
 #endif
 
         // Draw the FPS counter if enabled
@@ -1038,14 +1054,32 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
 #endif
 
 #ifdef FRAME_CAPTURE
-        // Start capturing frames when L, R and Y are held
-        uint32_t combo = keyBinds[INPUT_L] | keyBinds[INPUT_R] | keyBinds[INPUT_Y];
-        if ((held & combo) == combo && FrameCapture::state.load() != 1 && FrameCapture::state.load() != 2) {
-            delete[] FrameCapture::frames;
-            FrameCapture::frames = new FrameCapture::Frame[FrameCapture::FRAMES]();
-            FrameCapture::firstFrame = FrameCapture::emuFrame + 2;
-            FrameCapture::state.store(1);
+        // Record frames into a ring all the time, as many as fit; when L, R and Y are pressed, keep the last ones,
+        // a few frames on so the frames shown when they were pressed are finished
+        if (!FrameCapture::frames) {
+            for (int n = FrameCapture::FRAMES; n >= 30 && !FrameCapture::frames; n -= 30) {
+                FrameCapture::frames = new (std::nothrow) FrameCapture::Frame[n]();
+                if (FrameCapture::frames) FrameCapture::count = n;
+            }
+            // The 3D frames' polygons too, if there's room after the frames
+            FrameCapture::snapBytes = 12 + FrameCapture::SNAP_POLYGONS * sizeof(_Polygon) +
+                FrameCapture::SNAP_VERTICES * sizeof(Vertex) + FrameCapture::SNAP_EXTRA;
+            if (FrameCapture::frames)
+                FrameCapture::snaps = new (std::nothrow) uint8_t[FrameCapture::SNAPS * FrameCapture::snapBytes]();
+            if (FrameCapture::frames) FrameCapture::state.store(1);
         }
+        uint32_t combo = keyBinds[INPUT_L] | keyBinds[INPUT_R] | keyBinds[INPUT_Y];
+        static bool comboHeld = false;
+        if ((held & combo) == combo && !comboHeld) {
+            if (FrameCapture::state.load() == 1 && !FrameCapture::stopFrame) {
+                FrameCapture::stopFrame = FrameCapture::emuFrame + 6;
+            }
+            else if (FrameCapture::state.load() == 3) {
+                FrameCapture::stopFrame = 0;
+                FrameCapture::state.store(1);
+            }
+        }
+        comboHeld = (held & combo) == combo;
 #endif
 
         // Send input to the core

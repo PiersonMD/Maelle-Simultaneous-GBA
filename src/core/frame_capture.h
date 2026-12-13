@@ -17,8 +17,9 @@
     along with Maelle. If not, see <https://www.gnu.org/licenses/>.
 */
 
-// Frame capture for debug builds with FRAME_CAPTURE: records consecutive frames at each step of the pipeline, at
-// native resolution, so a dump can show where a frame first goes wrong. The 3D layer is recorded as the 2D engine
+// Frame capture for debug builds with FRAME_CAPTURE: records frames at each step of the pipeline all the time, at native
+// resolution, into a ring that L, R and Y keep the last of, so a dump can show where a frame first goes wrong, even when
+// it only goes wrong while other buttons or the touch screen are held. The 3D layer is recorded as the 2D engine
 // reads it, with which 3D frame and scanline each row was read at, then both screens as the 2D engine finishes them,
 // then what the UI draws, with which frame it was, and the high-res 3D frame it draws over them if there is one; 3D
 // frames record what they were drawn with. With high-res 3D, the 3D layer is recorded as the 2D engine reads it at the
@@ -32,8 +33,8 @@
 #include <cstdint>
 
 namespace FrameCapture {
-    const int FRAMES = 24; // Consecutive frames to capture
-    const int RENDERS = 64; // 3D frames to remember, by their ID
+    const int FRAMES = 150; // Frames to keep in the ring, the last 2.5 seconds; fewer if memory is short
+    const int RENDERS = 512; // 3D frames to remember, by their ID
 
     struct Frame {
         uint32_t emuFrame; // The emulator's frame number
@@ -58,11 +59,28 @@ namespace FrameCapture {
         uint64_t startTime, endTime; // When the renderer started and finished it, in OS ticks
     };
 
-    inline std::atomic<int> state(0); // 0 = idle, 1 = capturing, 2 = captured, waiting to be written, 3 = written
+    // Frames are recorded all the time into a ring, and the combo keeps the last ones, for glitches that only happen
+    // while other buttons are held
+    inline std::atomic<int> state(0); // 0 = idle, 1 = recording, 2 = stopped, waiting to be written, 3 = written
     inline uint32_t emuFrame = 0; // The emulator's frame number, counted when frames are finished
-    inline uint32_t firstFrame = 0; // The first captured frame number
+    inline uint32_t firstFrame = 0; // The first captured frame number, once stopped
+    inline uint32_t stopFrame = 0; // The frame recording stops at, once the combo was pressed, or 0
+    inline int count = 0; // How many frames the ring holds
+    inline int written = 0; // How many captures were written
     inline uint32_t renderId = 0; // The current 3D frame's ID
     inline Frame *frames = nullptr;
+
+    // Each 3D frame's polygons and vertices as the renderer got them, by 3D frame ID, in a ring of their own: the
+    // ID, polygon count and vertex count as words, then the polygons and vertices as the core lays them out
+    const int SNAPS = 160;
+    // After the vertices: the 3D rendering registers (SNAP_REGS bytes), then the texture (up to SNAP_TEXTURE bytes)
+    // and palette (SNAP_PALETTE bytes) of the last 2 polygons with translucent texture formats, each after a header of
+    // its polygon index, texture address, palette address and texture size in bytes
+    const size_t SNAP_REGS = 128, SNAP_TEXTURE = 0x10000, SNAP_PALETTE = 64;
+    const size_t SNAP_EXTRA = SNAP_REGS + 2 * (16 + SNAP_TEXTURE + SNAP_PALETTE);
+    const size_t SNAP_POLYGONS = 2048, SNAP_VERTICES = 6144;
+    inline size_t snapBytes = 0; // Set by the renderer from its structure sizes
+    inline uint8_t *snaps = nullptr;
     inline Render renders[RENDERS + 1]; // The last one takes 3D frames drawn after a capture, which aren't recorded
 
     // Get the record for a 3D frame, by its ID; ID 0 means it isn't recorded
@@ -72,8 +90,8 @@ namespace FrameCapture {
 
     // Get the capture slot for an emulator frame, if it's being captured
     inline Frame *slot(uint32_t frame) {
-        if (state.load() != 1 || !frames || frame < firstFrame || frame >= firstFrame + FRAMES) return nullptr;
-        return &frames[frame - firstFrame];
+        if (state.load() != 1 || !frames || !count) return nullptr;
+        return &frames[frame % count];
     }
 }
 

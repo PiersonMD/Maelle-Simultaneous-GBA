@@ -5,7 +5,9 @@
 #   heartbeat    Progress counters and timings in heartbeat.log, 4 times a second
 #   timeline     Heartbeat, plus the GPU 3D renderer waiting for the GPU between parts of a frame to time each exactly
 #   nocrackfill  Heartbeat without the GPU 3D renderer filling cracks between polygons, to compare frame times
-#   capture      Hold L+R+Y (ZL+ZR+Y on the GamePad) to record 24 frames at each step of the pipeline to capture.bin
+#   capture      Records the last 150 frames at each step of the pipeline all the time, and each 3D frame's polygons,
+#                3D registers and translucent textures; L+R+Y (ZL+ZR+Y on the GamePad) writes them to capture.bin and
+#                capturepolys.bin
 #   statedebug   Heartbeat, plus snapshots of what decides whether the CPUs run in statelog.txt around state loads
 #   gpudump      Polygons, 3D layers and GPU renderer frames dumped every 60 frames, and frames drawn in software too
 #   threadprobe  Every thread's state on request over UDP, answered from each core, for freezes

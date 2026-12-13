@@ -6,8 +6,9 @@
 #   NN_mark.ppm    the same, with the pixels the 2D engine took from the 3D layer in magenta
 #   NN_ui.ppm      the screens as the UI got them
 #   NN_hires.ppm   with high-res 3D, the high-res 3D frame the UI drew over them
-# It also lists each frame with the 3D frames its rows came from. Frames the emulator didn't draw, since the UI was
-# behind, have no screens
+# It also lists each frame with the 3D frames its rows came from. The frames are a ring recorded all the time, oldest
+# first; a frame the emulator didn't hand to the UI keeps what an older frame left in its slot, so only frames whose
+# emulator frame number matches their place are new. capturepolys.py reads the 3D frames' polygons
 # The file has a header of 6 big-endian words (magic, frame count, first frame, frame size, 3D frame count and size),
 # then the frames and the 3D frames, as src/core/frame_capture.h lays them out
 # Usage: capture.py <capture.bin> <folder for images> [frame numbers to write]

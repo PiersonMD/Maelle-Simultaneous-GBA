@@ -351,6 +351,38 @@ void Gpu3DRenderer::drawScanline(int line) {
         render.clearImageOffset = clearImageOffset;
         render.polygons = core->gpu3D.polygonCountOut;
         render.startTime = OSGetSystemTime();
+        if (captureId && FrameCapture::snaps) {
+            uint8_t *snap = &FrameCapture::snaps[(captureId % FrameCapture::SNAPS) * FrameCapture::snapBytes];
+            uint32_t head[3] = { captureId, core->gpu3D.polygonCountOut, core->gpu3D.vertexCountOut };
+            memcpy(snap, head, sizeof(head));
+            memcpy(snap + sizeof(head), core->gpu3D.polygonsOut, FrameCapture::SNAP_POLYGONS * sizeof(_Polygon));
+            memcpy(snap + sizeof(head) + FrameCapture::SNAP_POLYGONS * sizeof(_Polygon), core->gpu3D.verticesOut,
+                FrameCapture::SNAP_VERTICES * sizeof(Vertex));
+            uint8_t *extra = snap + FrameCapture::snapBytes - FrameCapture::SNAP_EXTRA;
+            memset(extra, 0, FrameCapture::SNAP_EXTRA);
+            uint8_t *r = extra;
+            auto put = [&](const void *data, size_t size) { memcpy(r, data, size); r += size; };
+            uint32_t words[] = { disp3DCnt, clearColor, fogColor, clearDepth, fogOffset, alphaTestRef };
+            put(words, sizeof(words));
+            put(fogTable, sizeof(fogTable));
+            put(edgeColor, sizeof(edgeColor));
+            put(toonTable, sizeof(toonTable));
+            uint8_t *t = extra + FrameCapture::SNAP_REGS;
+            int found = 0;
+            for (int i = core->gpu3D.polygonCountOut - 1; i >= 0 && found < 2; i--) {
+                _Polygon *p = &core->gpu3D.polygonsOut[i];
+                if (p->textureFmt != 1 && p->textureFmt != 6) continue;
+                uint32_t bytes = std::min<uint32_t>(p->sizeS * p->sizeT, FrameCapture::SNAP_TEXTURE);
+                uint32_t info[4] = { (uint32_t)i, p->textureAddr, p->paletteAddr, bytes };
+                memcpy(t, info, sizeof(info));
+                for (uint32_t b = 0; b < bytes; b++)
+                    if (uint8_t *texel = getTexture(p->textureAddr + b)) t[16 + b] = *texel;
+                for (uint32_t b = 0; b < FrameCapture::SNAP_PALETTE; b++)
+                    if (uint8_t *color = getPalette(p->paletteAddr + b)) t[16 + FrameCapture::SNAP_TEXTURE + b] = *color;
+                t += 16 + FrameCapture::SNAP_TEXTURE + FrameCapture::SNAP_PALETTE;
+                found++;
+            }
+        }
 #endif
 #ifdef GPU_DUMP
         // Debug builds save a frame's polygons and vertices every 60 frames, cycling through 4 files for each
