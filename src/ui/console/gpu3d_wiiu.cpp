@@ -157,12 +157,13 @@ static void drawVertices(GX2PrimitiveMode primitive, uint32_t count, uint32_t fi
     if (count) GX2DrawEx(primitive, count, first, 1);
 }
 
-// A polygon's vertices as floats, for working out creases and cutting bands: position, Z, W and texture coordinates in
-// texels as the vertex conversion has them, then 1/W, the texture coordinates over W and the reciprocal of each edge's
-// height (edge k goes from vertex k to the next, 0 for horizontal ones), which the crease scores fill in
+// A polygon's vertices as floats, for working out creases and cutting bands: position, Z, W, texture coordinates in
+// texels and color levels (0 to 63) as the vertex conversion has them, then 1/W, the texture coordinates and colors over
+// W and the reciprocal of each edge's height (edge k goes from vertex k to the next, 0 for horizontal ones), which the
+// crease scores fill in
 struct PolygonFloats {
-    float x[10], y[10], z[10], w[10], s[10], t[10];
-    float q[10], sq[10], tq[10], invHeight[10];
+    float x[10], y[10], z[10], w[10], s[10], t[10], c[3][10];
+    float q[10], sq[10], tq[10], cq[3][10], invHeight[10];
 };
 
 // Score how far a polygon's triangles would leave its texture from where the DS draws it, for each vertex the fan of
@@ -173,11 +174,18 @@ struct PolygonFloats {
 // while each GPU triangle follows its own mapping, leaving a crease along the diagonals between them that moves with the
 // camera. Each start gives other diagonals, scored by how far their middles, where creases are about their widest, are
 // from the DS's rows, in texels; polygons that follow one mapping score about 0 with any start
+// Vertex colors crease the same way, which shows where a polygon has a corner much darker than the others, like the
+// edges of Phantom Hourglass's dungeon paths; they count an eighth of a texel per color level. Without them, such a
+// polygon switched between bands and triangles as its texture crossed the limit while the camera moved, and its shading
+// changed by up to 15 levels each time
+static constexpr float COLOR_CREASE_SCALE = 1.0f / 8;
 static int fanScores(int size, PolygonFloats &p, float (&score)[10]) {
     for (int k = 0; k < size; k++) {
         p.q[k] = 1.0f / p.w[k];
         p.sq[k] = p.s[k] * p.q[k];
         p.tq[k] = p.t[k] * p.q[k];
+        for (int c = 0; c < 3; c++)
+            p.cq[c][k] = p.c[c][k] * p.q[k];
     }
     for (int e = 0; e < size; e++) {
         int d = (e + 1 < size) ? e + 1 : 0;
@@ -189,30 +197,46 @@ static int fanScores(int size, PolygonFloats &p, float (&score)[10]) {
     // denominator, which needs one division instead of two
     auto mismatch = [&](int a, int b) {
         float mx = (p.x[a] + p.x[b]) * 0.5f, my = (p.y[a] + p.y[b]) * 0.5f;
-        float lx = 1e9f, rx = -1e9f, l[3] = {}, r[3] = {};
+        float lx = 1e9f, rx = -1e9f, l[6] = {}, r[6] = {};
+        int le = -1, re = -1;
+        float lf = 0, rf = 0;
         for (int e = 0; e < size; e++) {
             int c = e, d = (e + 1 < size) ? e + 1 : 0;
             if (!p.invHeight[e] || my < std::min(p.y[c], p.y[d]) || my >= std::max(p.y[c], p.y[d])) continue;
             float f = (my - p.y[c]) * p.invHeight[e], ex = p.x[c] + (p.x[d] - p.x[c]) * f;
             if (ex < lx) {
                 lx = ex;
-                l[0] = p.q[c] + (p.q[d] - p.q[c]) * f;
-                l[1] = p.sq[c] + (p.sq[d] - p.sq[c]) * f;
-                l[2] = p.tq[c] + (p.tq[d] - p.tq[c]) * f;
+                le = e;
+                lf = f;
             }
             if (ex > rx) {
                 rx = ex;
-                r[0] = p.q[c] + (p.q[d] - p.q[c]) * f;
-                r[1] = p.sq[c] + (p.sq[d] - p.sq[c]) * f;
-                r[2] = p.tq[c] + (p.tq[d] - p.tq[c]) * f;
+                re = e;
+                rf = f;
             }
         }
         if (rx < lx) return 1e9f;
+        auto along = [&](float (&v)[6], int e, float f) {
+            int c = e, d = (e + 1 < size) ? e + 1 : 0;
+            v[0] = p.q[c] + (p.q[d] - p.q[c]) * f;
+            v[1] = p.sq[c] + (p.sq[d] - p.sq[c]) * f;
+            v[2] = p.tq[c] + (p.tq[d] - p.tq[c]) * f;
+            for (int k = 0; k < 3; k++)
+                v[3 + k] = p.cq[k][c] + (p.cq[k][d] - p.cq[k][c]) * f;
+        };
+        along(l, le, lf);
+        along(r, re, rf);
         float f = (rx > lx) ? (mx - lx) / (rx - lx) : 0.0f;
         float rq = l[0] + (r[0] - l[0]) * f, rs = l[1] + (r[1] - l[1]) * f, rt = l[2] + (r[2] - l[2]) * f;
         float dq = p.q[a] + p.q[b], over = 1.0f / (dq * rq);
         float ds = ((p.sq[a] + p.sq[b]) * rq - rs * dq) * over, dt = ((p.tq[a] + p.tq[b]) * rq - rt * dq) * over;
-        return std::max(fabsf(ds), fabsf(dt));
+        float worst = std::max(fabsf(ds), fabsf(dt));
+        for (int k = 0; k < 3; k++) {
+            float rc = l[3 + k] + (r[3 + k] - l[3 + k]) * f;
+            float dc = ((p.cq[k][a] + p.cq[k][b]) * rq - rc * dq) * over;
+            worst = std::max(worst, fabsf(dc) * COLOR_CREASE_SCALE);
+        }
+        return worst;
     };
 
     // Score each start by its worst diagonal, working each diagonal out once
@@ -1738,6 +1762,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 pf.w[k] = w;
                 pf.s[k] = s;
                 pf.t[k] = t;
+                pf.c[0][k] = float((v.color >> 0) & 0x3F);
+                pf.c[1][k] = float((v.color >> 6) & 0x3F);
+                pf.c[2][k] = float((v.color >> 12) & 0x3F);
                 place(out, x, y, z, w);
                 out.tex[0] = s - shiftS;
                 out.tex[1] = t - shiftT;
@@ -1773,8 +1800,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     out.tex[2] = out.tex[3] = out.attrib[1] = 1000.0f;
                 }
             }
-            // Textured polygons whose triangles would crease the texture by more than an eighth of a texel are cut into
-            // bands, which their shaders draw like the DS's rows; those whose shaders can't start the fan from the
+            // Textured polygons whose triangles would crease the texture by more than an eighth of a texel, or their
+            // vertex colors by more than a level, are cut into bands, which their shaders draw like the DS's rows
+            // (colors still change across each band's triangles, which keeps them within a few levels); those whose
+            // shaders can't start the fan from the
             // vertex whose diagonals crease the least instead, see fanScores. Polygons under 8 native pixels on both
             // sides are left as they are: a crease can only bend the texture inside them, and on a Mario Kart starting
             // grid they're about a third of the polygons that would be checked and cut
