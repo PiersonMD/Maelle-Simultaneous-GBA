@@ -361,7 +361,12 @@ int ConsoleUI::stringWidth(const std::string &string) {
     return int(width + 0.5f);
 }
 
+static uint32_t cafeLanguage();
+
 void ConsoleUI::initialize(int width, int height, std::string root, std::string prefix) {
+    // Read the system language now, so loading a game doesn't have to (see cafeLanguage)
+    cafeLanguage();
+
     // Initialize bitmap textures
     fileTextures[0] = bmpToTexture(&_binary_src_ui_console_images_file_dark_bmp_start);
     fileTextures[1] = bmpToTexture(&_binary_src_ui_console_images_file_light_bmp_start);
@@ -2458,7 +2463,7 @@ static std::string menuText(const std::u16string &text) {
     return utf16To8(shown);
 }
 
-static uint32_t cafeLanguage() {
+static uint32_t readCafeLanguage() {
     // Read the Wii U's language, which numbers the ones shared with the DS the same way
     alignas(0x40) uint32_t value = LG_ENGLISH;
     alignas(0x40) UCSysConfig config = { "cafe.language", 0x777, UC_DATATYPE_UNSIGNED_INT, 0, sizeof(value), &value };
@@ -2467,6 +2472,13 @@ static uint32_t cafeLanguage() {
         if (UCReadSysConfig(handle, 1, &config) != 0) value = LG_ENGLISH;
         UCClose(handle);
     }
+    return value;
+}
+
+static uint32_t cafeLanguage() {
+    // The language can't change while Maelle runs, so it's read once, when the UI starts: the read goes through the
+    // system (and any plugin hooking it), and on 2026-12-14 one stalled the UI for over 6 seconds loading a game
+    static const uint32_t value = readCafeLanguage();
     return value;
 }
 
