@@ -807,9 +807,11 @@ bool CartridgeNds::loadRom() {
     // than on a DS; Metal Slug 7's busy scenes then fell to 12-18 updates a second where they hold close to 30 counted
     // like DSi software, and Bowser's Inside Story's Giant Battles fell to 30 while Bowser breathes fire, where the ARM9
     // has over 40% to spare counted that way. Doing that for every game costs others frame rate and moves their timing,
-    // so it's per title
+    // so it's per title. At half speed, The World Ends with You's movie after the first battle left Neku's run blank and
+    // split its texture VRAM until a 64KB texture didn't fit; the game then freed the missing block through a null
+    // pointer, writing 0 over the start of its interrupt handler in the instruction TCM, and hung
     uint32_t code3 = romCode & 0xFFFFFF;
-    core->memory.fullSpeedArm9 = (code3 == 0x374D59 || code3 == 0x4A4C43); // YM7 and CLJ, any region
+    core->memory.fullSpeedArm9 = (code3 == 0x374D59 || code3 == 0x4A4C43 || code3 == 0x4C5741); // YM7, CLJ, AWL, any region
     core->memory.updateDsiTiming();
 
     // The same goes for DSi software at 133MHz, whose ARM9 still counts cached code at half its speed; Hero of Sparta's
