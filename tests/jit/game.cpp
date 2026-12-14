@@ -715,7 +715,7 @@ static void writeProfile() {
 int main(int argc, char **argv) {
     if (argc < 5) {
         printf("Usage: game <system files folder> <NDS or GBA ROM, or - for none> <interp|portable|native|clear|set> <frames> [fast] [dsi] [firmware] [press=N] "
-            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [wifi] [realtime] [live] [window] [input] [exact] [highres] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
+            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
         return 2;
     }
     std::string files = argv[1], mode = argv[3];
@@ -727,10 +727,11 @@ int main(int argc, char **argv) {
     bool ring = false;
     std::string ppm, results, ramFile, wav, ringWav, sdImage, romtest, stateFile, keepRam, resetRam, melonFile;
     std::map<int, int> late; // Frames the console would take longer than a refresh over, and how many refreshes they take
-    struct Dump { uint32_t address, size; std::string path; };
+    struct Dump { uint32_t address, size; std::string path; bool arm7 = true; };
     std::vector<Dump> dumps;
     std::vector<std::pair<int, int>> inputs; // Frame and key to press then, for 2 frames
     std::vector<std::array<int, 3>> taps; // Frame and bottom screen position to touch then, for 8 frames
+    std::vector<std::array<int, 6>> drags; // Frame, start and end positions, and frames to move the stylus over
     for (int i = 5; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "fast") fast = true;
@@ -774,10 +775,12 @@ int main(int argc, char **argv) {
         else if (arg.rfind("results=", 0) == 0) results = arg.substr(8);
         else if (arg.rfind("ram=", 0) == 0) ramFile = arg.substr(4);
         else if (arg.rfind("melondump=", 0) == 0) melonFile = arg.substr(10); // The machine for melonDS after loading a state
-        else if (arg.rfind("dump=", 0) == 0) { // Save memory as the ARM7 sees it at the end, as address:size:path in hex
+        else if (arg.rfind("dump=", 0) == 0 || arg.rfind("dump9=", 0) == 0) {
+            // Save memory as the ARM7 (dump=) or ARM9 (dump9=) sees it at the end, as address:size:path in hex
+            bool arm7 = arg[4] == '=';
             size_t c1 = arg.find(':'), c2 = arg.find(':', c1 + 1);
-            dumps.push_back({ (uint32_t)strtoul(arg.c_str() + 5, nullptr, 16),
-                (uint32_t)strtoul(arg.c_str() + c1 + 1, nullptr, 16), arg.substr(c2 + 1) });
+            dumps.push_back({ (uint32_t)strtoul(arg.c_str() + (arm7 ? 5 : 6), nullptr, 16),
+                (uint32_t)strtoul(arg.c_str() + c1 + 1, nullptr, 16), arg.substr(c2 + 1), arm7 });
         }
         else if (arg.rfind("romtest=", 0) == 0) romtest = arg.substr(8); // Where tests/rom's ROM saves its results
         else if (arg.rfind("keepram=", 0) == 0) keepRam = arg.substr(8); // Where a DSi reset to the menu saves RAM + boot flag
@@ -811,6 +814,17 @@ int main(int argc, char **argv) {
                 std::string tap = arg.substr(at, end == std::string::npos ? std::string::npos : end - at);
                 size_t c1 = tap.find(':'), c2 = tap.find(':', c1 + 1);
                 taps.push_back({ atoi(tap.c_str()), atoi(tap.c_str() + c1 + 1), atoi(tap.c_str() + c2 + 1) });
+                at = (end == std::string::npos) ? arg.size() : end + 1;
+            }
+        }
+        else if (arg.rfind("drags=", 0) == 0) {
+            // Comma-separated frame:x1:y1:x2:y2:frames, the stylus held down while it moves in a line
+            for (size_t at = 6; at < arg.size();) {
+                size_t end = arg.find(',', at);
+                std::string drag = arg.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                std::array<int, 6> d = {};
+                for (size_t k = 0, p = 0; k < 6; k++, p = drag.find(':', p) + 1) d[k] = atoi(drag.c_str() + p);
+                drags.push_back(d);
                 at = (end == std::string::npos) ? arg.size() : end + 1;
             }
         }
@@ -1053,6 +1067,14 @@ int main(int argc, char **argv) {
             if (i == tap[0]) { core->input.pressScreen(); core->spi.setTouch(tap[1], tap[2]); }
             if (i == tap[0] + 8) { core->input.releaseScreen(); core->spi.clearTouch(); }
         }
+        for (auto &d: drags) {
+            int n = std::max(d[5], 1);
+            if (i >= d[0] && i <= d[0] + n) {
+                if (i == d[0]) core->input.pressScreen();
+                core->spi.setTouch(d[1] + (d[3] - d[1]) * (i - d[0]) / n, d[2] + (d[4] - d[2]) * (i - d[0]) / n);
+            }
+            if (i == d[0] + n + 1) { core->input.releaseScreen(); core->spi.clearTouch(); }
+        }
         if (i == stateSave) {
             core->saveStates.setPath("test.state", false);
             printf("state saved at frame %d: %d\n", i, core->saveStates.saveState());
@@ -1168,7 +1190,7 @@ int main(int argc, char **argv) {
     }
     for (Dump &d : dumps) {
         FILE *out = fopen(d.path.c_str(), "wb");
-        for (uint32_t a = 0; a < d.size; a++) fputc(mem.read<uint8_t>(1, d.address + a), out);
+        for (uint32_t a = 0; a < d.size; a++) fputc(mem.read<uint8_t>(d.arm7, d.address + a), out);
         fclose(out);
     }
     if (!results.empty()) {
