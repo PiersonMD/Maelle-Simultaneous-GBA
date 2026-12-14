@@ -94,11 +94,13 @@ void Interpreter::init() {
 }
 
 void Interpreter::directBoot() {
-    // Prepare to directly boot a ROM
-    setCpsr(0x000000DF); // System, interrupts off
+    // Prepare to directly boot a ROM; the GBA's BIOS leaves interrupts on, r12 cleared, and the saved states of the
+    // supervisor and IRQ modes as 0 written with MSR, which keeps mode bit 4 set
+    setCpsr(core->gbaMode ? 0x0000001F : 0x000000DF); // System, interrupts off on the DS
     registersUsr[15] = core->gbaMode ? 0x8000000 : entryAddr;
     registersUsr[14] = registersUsr[15];
-    registersUsr[12] = registersUsr[15];
+    registersUsr[12] = core->gbaMode ? 0 : registersUsr[15];
+    if (core->gbaMode) spsrSvc = spsrIrq = 0x10;
     registersUsr[13] = arm7 ? (core->gbaMode ? 0x3007F00 : 0x380FD80) : 0x3002F7C;
     registersIrq[0] = arm7 ? (core->gbaMode ? 0x3007FA0 : 0x380FF80) : 0x3003F80;
     registersSvc[0] = arm7 ? (core->gbaMode ? 0x3007FE0 : 0x380FFC0) : 0x3003FC0;
@@ -598,6 +600,10 @@ int Interpreter::handleReserved(uint32_t opcode) {
     if (bios && opcode == 0xFF000000)
         return finishHleIrq();
 
+    // Software that takes exceptions itself can pass SWIs on to the BIOS's SWI vector, where HLE has this opcode
+    if (bios && opcode == HLE_SWI_TRAP)
+        return hleSwiTrap();
+
     // If a DLDI function was jumped to, HLE it and return
     if (core->dldi.isPatched()) {
         uint32_t **r = registers;
@@ -629,6 +635,54 @@ int Interpreter::handleHleIrq() {
     return 3;
 }
 
+int Interpreter::hleSwiTrap() {
+    // Return to the code that took the SWI, then run the SWI with HLE as if it had come straight there; jump back to
+    // after the SWI unless the function went somewhere else itself
+    uint32_t ret = *registers[14];
+    setCpsr(*spsr);
+    bool thumb = cpsr & BIT(5);
+    *registers[15] = ret + (thumb ? 2 : 4) - 4; // Where SWI handlers leave the program counter for exception()
+    uint32_t after = *registers[15] + 4;
+    int cycles = bios->execute(0x08, registers);
+    if (*registers[15] == after && bool(cpsr & BIT(5)) == thumb) {
+        *registers[15] = ret;
+        flushPipeline();
+    }
+    return cycles;
+}
+
+int Interpreter::enterBios(uint32_t address) {
+    // Take a SWI as a real exception into the HLE BIOS's own code at the given address, as the SWI handler would
+    // with a real BIOS; the program counter is where SWI handlers leave it for exception()
+    setCpsr((cpsr & ~0x3F) | BIT(7) | 0x13, true); // ARM, interrupts off, supervisor
+    *registers[14] = *registers[15] + ((*spsr & BIT(5)) >> 4);
+    *registers[15] = address;
+    flushPipeline();
+    return 3;
+}
+
+void Interpreter::hleSoftReset(uint32_t svcSp, uint32_t irqSp, uint32_t sysSp, uint32_t mode, int zeroRegs,
+        uint32_t entry) {
+    // Reset the CPU as the BIOS's SoftReset does: supervisor and IRQ stacks set with their link registers and saved
+    // states cleared, then the given system mode with its stack, the first registers zeroed, and a jump to the entry
+    // in ARM or THUMB by its bit 0
+    setCpsr(0xD3);
+    *registers[13] = svcSp;
+    *registers[14] = 0;
+    *spsr = 0x10; // The BIOS writes 0 with MSR, which keeps mode bit 4 set
+    setCpsr(0xD2);
+    *registers[13] = irqSp;
+    *registers[14] = 0;
+    *spsr = 0x10;
+    setCpsr(mode | ((entry & BIT(0)) << 5));
+    *registers[13] = sysSp;
+    for (int i = 0; i < zeroRegs; i++)
+        *registers[i] = 0;
+    *registers[14] = entry;
+    *registers[15] = entry;
+    flushPipeline();
+}
+
 int Interpreter::finishHleIrq() {
     // Update the wait flags if in the middle of an HLE IntrWait function
     if (bios->shouldCheck())
@@ -638,6 +692,7 @@ int Interpreter::finishHleIrq() {
     ldmiaW((13 << 16) | BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(12) | BIT(14));
     *registers[15] = *registers[14] - 4;
     if (spsr) setCpsr(*spsr);
+    bios->finishWait(registers);
     flushPipeline();
     return 3;
 }

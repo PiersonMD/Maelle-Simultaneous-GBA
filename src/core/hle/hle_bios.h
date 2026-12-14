@@ -24,22 +24,44 @@
 
 class Core;
 
+// The opcode HLE puts at the BIOS SWI vector, a reserved one the interpreter turns into an HLE SWI
+#define HLE_SWI_TRAP 0xFF0000AA
+
+// Code the HLE BIOS runs as guest code, from hle_bios_guest.h (see guest/build.sh)
+struct HleGuestImage {
+    const uint8_t *code;
+    uint32_t size;
+    uint32_t offset; // Where it goes in the BIOS area
+    uint32_t entries[0x2B]; // The address of each SWI it has, or 0
+};
+
 class HleBios {
 public:
     static int (HleBios::*swiTable9[0x21])(uint32_t**);
     static int (HleBios::*swiTable7[0x21])(uint32_t**);
-    static int (HleBios::*swiTableGba[0x21])(uint32_t**);
+    static int (HleBios::*swiTableGba[0x2C])(uint32_t**);
 
-    HleBios(Core *core, bool arm7, int (HleBios::**swiTable)(uint32_t**)):
-        core(core), arm7(arm7), swiTable(swiTable) {}
+    HleBios(Core *core, bool arm7, int (HleBios::**swiTable)(uint32_t**));
+    const HleGuestImage &guestImage() { return *guest; }
     void saveState(FILE *file);
     void loadState(FILE *file, uint32_t version);
 
     int execute(uint8_t vector, uint32_t **registers);
     void checkWaitFlags();
     bool shouldCheck() { return waitFlags; }
+    void finishWait(uint32_t **registers) {
+        if (waitDone) *registers[0] = waitMatched, waitDone = false;
+    }
 
+    int swiSoftReset(uint32_t **registers);
     int swiRegRamReset(uint32_t **registers);
+    int swiHardReset(uint32_t **registers);
+    int swiGetBiosChecksum(uint32_t **registers);
+    int swiCustomHalt(uint32_t **registers);
+    int swiCustomPost(uint32_t **registers);
+    int swiGetBootProcs(uint32_t **registers);
+    int swiMidiKey2Freq(uint32_t **registers);
+    int swiMultiBoot(uint32_t **registers);
     int swiWaitByLoop(uint32_t **registers);
     int swiInterruptWait(uint32_t **registers);
     int swiVBlankIntrWait(uint32_t **registers);
@@ -67,6 +89,16 @@ public:
     int swiGetPitchTable(uint32_t **registers);
     int swiGetVolumeTable(uint32_t **registers);
     int swiUnknown(uint32_t **registers);
+    int swiCpuSetGba(uint32_t **registers);
+    int swiIntrWaitGba(uint32_t **registers);
+    int swiCpuFastSetGba(uint32_t **registers);
+    int swiBitUnpackGba(uint32_t **registers);
+    int swiLz77Gba(uint32_t **registers);
+    int swiLz77VramGba(uint32_t **registers);
+    int swiHuffGba(uint32_t **registers);
+    int swiRunlenGba(uint32_t **registers);
+    int swiDiff8Gba(uint32_t **registers);
+    int swiDiff16Gba(uint32_t **registers);
 
     int swiDsiSha1(uint8_t comment, uint32_t **registers);
 
@@ -74,10 +106,18 @@ private:
     Core *core;
     bool arm7;
     int (HleBios::**swiTable)(uint32_t**);
+    const HleGuestImage *guest;
 
     static const uint16_t affineTable[0x100];
     uint32_t waitFlags = 0;
+    uint32_t waitMatched = 0; // What a GBA IntrWait matched when an interrupt ended it, for r0
+    bool waitDone = false;
 
+    void fillWords(uint32_t address, uint32_t words);
+    int gbaCost(int function, uint32_t c0 = 0, uint32_t c1 = 0, uint32_t c2 = 0, uint32_t c3 = 0);
+    bool gbaSourceOk(uint32_t src, uint32_t length);
+    uint32_t gbaLoad16(uint32_t address);
+    uint32_t gbaLoad32(uint32_t address);
     void sha1Copy(uint32_t dst, uint32_t src, uint32_t size);
     void sha1Transform(uint32_t context, uint32_t data, uint32_t size);
 };

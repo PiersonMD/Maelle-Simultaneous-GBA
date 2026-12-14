@@ -249,8 +249,11 @@ bool Memory::loadBios9() {
         return true;
     }
 
-    // Prepare HLE BIOS with a special opcode for interrupt return
+    // Prepare HLE BIOS with a special opcode for interrupt return, and the code it runs as guest code
     bios9[3] = 0xFF;
+    U32TO8(bios9, 0x08, HLE_SWI_TRAP); // The SWI vector, for software that passes SWIs on to it
+    const HleGuestImage &guest9 = core->hleBios[0].guestImage();
+    memcpy(&bios9[guest9.offset], guest9.code, guest9.size);
     core->interpreter[0].bios = &core->hleBios[0];
     return false;
 }
@@ -264,8 +267,10 @@ bool Memory::loadBios7() {
         return true;
     }
 
-    // Prepare HLE BIOS with a special opcode for interrupt return
+    // Prepare HLE BIOS with a special opcode for interrupt return, and the code it runs as guest code
     bios7[3] = 0xFF;
+    const HleGuestImage &guest7 = core->hleBios[1].guestImage();
+    memcpy(&bios7[guest7.offset], guest7.code, guest7.size);
     core->interpreter[1].bios = &core->hleBios[1];
     return false;
 }
@@ -278,8 +283,10 @@ bool Memory::loadGbaBios() {
         return true;
     }
 
-    // Prepare HLE BIOS with a special opcode for interrupt return
+    // Prepare HLE BIOS with a special opcode for interrupt return, and the code it runs as guest code
     gbaBios[3] = 0xFF;
+    const HleGuestImage &guest = core->hleBios[2].guestImage();
+    memcpy(&gbaBios[guest.offset], guest.code, guest.size);
     return false;
 }
 

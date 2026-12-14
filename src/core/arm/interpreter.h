@@ -74,6 +74,9 @@ public:
     uint32_t getRegister(int i) { return *registers[i]; }
     uint32_t getCpsr() { return cpsr; }
     int handleHleIrq();
+    int enterBios(uint32_t address);
+    int hleSwiTrap();
+    void hleSoftReset(uint32_t svcSp, uint32_t irqSp, uint32_t sysSp, uint32_t mode, int zeroRegs, uint32_t entry);
     std::string compare(Interpreter &other);
 
     uint8_t readIme() { return ime; }
