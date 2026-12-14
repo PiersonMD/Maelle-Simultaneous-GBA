@@ -104,7 +104,8 @@ way is compared with the first. Options are:
 - `exact` to count the PowerPC instructions generated code runs one by one. The count is otherwise taken from the size of
   each piece of code entered, which is quick but misses how much of it ran, so it's only good for comparing like with like;
   this is many times slower
-- `trace=N` to also print both CPUs' registers at the start of every scanline from frame N
+- `trace=N` to also print both CPUs' registers at the start of every scanline from frame N; in GBA mode, the ARM7's, with
+  whether it's halted, IME, IE and IF
 - `ppm=file` to save the last frame, `ram=file` to save main RAM at the end, and `results=file` to save what
   `tests/hardware`'s ROM recorded, for its build
 - `headphones=N` to plug headphones into the DSi at frame N, as the GamePad's jack would

@@ -971,6 +971,19 @@ int main(int argc, char **argv) {
         scanline();
     };
 
+    // GBA mode has its own scanline task and only the ARM7 runs, so trace that with its interrupt state
+    static std::function<void()> gbaScanline = core->tasks[GBA_SCANLINE240];
+    if (traceFrom >= 0) core->tasks[GBA_SCANLINE240] = [traceFrom]() {
+        if (frameNow >= traceFrom) {
+            Interpreter &arm = core->interpreter[1];
+            printf("line %d gba cycles %u/%u halted %d ime %d ie %04X if %04X cpsr %08X", core->gpu.vCount,
+                core->globalCycles, arm.cycles, arm.halted, arm.readIme(), arm.readIe(0), arm.readIrf(0), arm.cpsr);
+            for (int r = 0; r < 16; r++) printf(" %08X", *arm.registers[r]);
+            printf("\n");
+        }
+        gbaScanline();
+    };
+
     // Print a line per frame that the runs can be compared by
     static uint32_t frame[256 * 192 * 2 * 4];
     auto savePpm = [](const std::string &path) {
@@ -1076,13 +1089,13 @@ int main(int argc, char **argv) {
             if (i == d[0] + n + 1) { core->input.releaseScreen(); core->spi.clearTouch(); }
         }
         if (i == stateSave) {
-            core->saveStates.setPath("test.state", false);
+            core->saveStates.setPath("test.state", core->gbaMode);
             printf("state saved at frame %d: %d\n", i, core->saveStates.saveState());
         }
         if (i == stateLoad) {
             // A state from the Wii U has its version big-endian, and its values get swapped as they're read
             if (!stateFile.empty()) {
-                core->saveStates.setPath(stateFile, false);
+                core->saveStates.setPath(stateFile, core->gbaMode);
                 uint32_t version = 0;
                 if (FILE *file = fopen(stateFile.c_str(), "rb")) {
                     fseek(file, 4, SEEK_SET);
