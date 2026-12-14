@@ -1959,8 +1959,21 @@ template <typename T> T Memory::ioReadGba(uint32_t address) {
             DEF_IO16(0x400010A, data = core->timers[1].readTmCntH(2)) // TM2CNT_H
             DEF_IO16(0x400010C, data = core->timers[1].readTmCntL(3)) // TM3CNT_L
             DEF_IO16(0x400010E, data = core->timers[1].readTmCntH(3)) // TM3CNT_H
+            DEF_IO16(0x4000120, data = core->gbaSerial.readData(0)) // SIODATA32_L/SIOMULTI0
+            DEF_IO16(0x4000122, data = core->gbaSerial.readData(1)) // SIODATA32_H/SIOMULTI1
+            DEF_IO16(0x4000124, data = core->gbaSerial.readData(2)) // SIOMULTI2
+            DEF_IO16(0x4000126, data = core->gbaSerial.readData(3)) // SIOMULTI3
+            DEF_IO16(0x4000128, data = core->gbaSerial.readSioCnt()) // SIOCNT
+            DEF_IO16(0x400012A, data = core->gbaSerial.readData8()) // SIODATA8/SIOMLT_SEND
             DEF_IO16(0x4000130, data = core->input.readKeyInput()) // KEYINPUT
             DEF_IO16(0x4000132, data = core->input.readKeyCnt(1)) // KEYCNT
+            DEF_IO16(0x4000134, data = core->gbaSerial.readRCnt()) // RCNT
+            DEF_IO16(0x4000140, data = core->gbaSerial.readJoyCnt()) // JOYCNT
+            DEF_IO16(0x4000150, data = core->gbaSerial.readJoyRecv(0)) // JOY_RECV_L
+            DEF_IO16(0x4000152, data = core->gbaSerial.readJoyRecv(1)) // JOY_RECV_H
+            DEF_IO16(0x4000154, data = core->gbaSerial.readJoyTrans(0)) // JOY_TRANS_L
+            DEF_IO16(0x4000156, data = core->gbaSerial.readJoyTrans(1)) // JOY_TRANS_H
+            DEF_IO16(0x4000158, data = core->gbaSerial.readJoyStat()) // JOYSTAT
             DEF_IO16(0x4000200, data = core->interpreter[1].readIe(0)) // IE
             DEF_IO16(0x4000202, data = core->interpreter[1].readIrf(0)) // IF
             DEF_IO16(0x4000204, data = gbaWaitCnt) // WAITCNT
@@ -2849,7 +2862,20 @@ template <typename T> void Memory::ioWriteGba(uint32_t address, T value) {
             DEF_IO16(0x400010E, core->timers[1].writeTmCntH(3, IOWR_PARAMS)) // TM3CNT_H
             DEF_IO16(0x4000200, core->interpreter[1].writeIe(0, IOWR_PARAMS)) // IE
             DEF_IO16(0x4000202, core->interpreter[1].writeIrf(0, IOWR_PARAMS)) // IF
+            DEF_IO16(0x4000120, core->gbaSerial.writeData(0, IOWR_PARAMS)) // SIODATA32_L/SIOMULTI0
+            DEF_IO16(0x4000122, core->gbaSerial.writeData(1, IOWR_PARAMS)) // SIODATA32_H/SIOMULTI1
+            DEF_IO16(0x4000124, core->gbaSerial.writeData(2, IOWR_PARAMS)) // SIOMULTI2
+            DEF_IO16(0x4000126, core->gbaSerial.writeData(3, IOWR_PARAMS)) // SIOMULTI3
+            DEF_IO16(0x4000128, core->gbaSerial.writeSioCnt(IOWR_PARAMS)) // SIOCNT
+            DEF_IO16(0x400012A, core->gbaSerial.writeData8(IOWR_PARAMS)) // SIODATA8/SIOMLT_SEND
             DEF_IO16(0x4000132, core->input.writeKeyCnt(1, IOWR_PARAMS)) // KEYCNT
+            DEF_IO16(0x4000134, core->gbaSerial.writeRCnt(IOWR_PARAMS)) // RCNT
+            DEF_IO16(0x4000140, core->gbaSerial.writeJoyCnt(IOWR_PARAMS)) // JOYCNT
+            DEF_IO16(0x4000150, core->gbaSerial.writeJoyRecv(0, IOWR_PARAMS)) // JOY_RECV_L
+            DEF_IO16(0x4000152, core->gbaSerial.writeJoyRecv(1, IOWR_PARAMS)) // JOY_RECV_H
+            DEF_IO16(0x4000154, core->gbaSerial.writeJoyTrans(0, IOWR_PARAMS)) // JOY_TRANS_L
+            DEF_IO16(0x4000156, core->gbaSerial.writeJoyTrans(1, IOWR_PARAMS)) // JOY_TRANS_H
+            DEF_IO16(0x4000158, core->gbaSerial.writeJoyStat(IOWR_PARAMS)) // JOYSTAT
             DEF_IO16(0x4000204, writeGbaWaitCnt(IOWR_PARAMS)) // WAITCNT
             DEF_IO08(0x4000208, core->interpreter[1].writeIme(IOWR_PARAMS8)) // IME
             DEF_IO08(0x4000300, core->interpreter[1].writePostFlg(IOWR_PARAMS8)) // POSTFLG
@@ -2859,13 +2885,9 @@ template <typename T> void Memory::ioWriteGba(uint32_t address, T value) {
             DEF_IO16(0x80000C8, core->rtc.writeGpControl(IOWR_PARAMS)) // GP_CONTROL
         }
 
-        // Handle unknown writes by doing nothing
-        if (i == 0) {
-            LOG_WARN("Unknown GBA I/O register write: 0x%X\n", address);
-            return;
-        }
-
-        // Ignore unknown writes after the first byte; this allows larger writes to smaller registers
+        // Skip bytes of unknown or read-only registers and go on with the rest, as a GBA does: the BIOS's
+        // RegisterRamReset clears KEYCNT with a word written to KEYINPUT
+        if (i == 0) LOG_WARN("Unknown GBA I/O register write: 0x%X\n", address);
         i++;
         continue;
 

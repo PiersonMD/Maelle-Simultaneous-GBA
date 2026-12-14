@@ -137,7 +137,7 @@ Core::Core(std::string ndsRom, std::string gbaRom, int id, int ndsRomFd, int gba
     int ndsSaveFd, int gbaSaveFd, int ndsStateFd, int gbaStateFd, int ndsCheatFd):
         id(id), actionReplay(this), aes(this), cartridgeGba(this), cartridgeNds(this), cp15(this), divSqrt(this), dldi(
         this), dma { Dma(this, 0), Dma(this, 1) }, gpu(this), gpu2D { Gpu2D(this, 0), Gpu2D(this, 1) }, gpu3D(this),
-        gpu3DRenderer(this), hleBios { HleBios(this, 0, HleBios::swiTable9), HleBios(this, 1, HleBios::
+        gpu3DRenderer(this), gbaSerial(this), hleBios { HleBios(this, 0, HleBios::swiTable9), HleBios(this, 1, HleBios::
         swiTable7), HleBios(this, 1, HleBios::swiTableGba) }, i2c(this), input(this), interpreter { Interpreter(
         this, 0), Interpreter(this, 1) }, ipc(this), jit(this, 0), jit7(this, 1), memory(this), ndma { Ndma(this, 0), Ndma(this, 1) }, rtc(this),
         saveStates(this), sdMmc(this, false), sdio(this, true), slot2(this), dsiWifi(this), dsiMic(this), dsiGpio(this), dsiCamera(this), dsiWareNand(this), dsiDsp(this), spi(this), spu(this), timers { Timers(this, 0), Timers(this, 1) }, wifi(this) {
@@ -208,6 +208,7 @@ Core::Core(std::string ndsRom, std::string gbaRom, int id, int ndsRomFd, int gba
     tasks[ARM7_INTERRUPT] = std::bind(&Interpreter::interrupt, &interpreter[1]);
     tasks[NDS_SPU_SAMPLE] = std::bind(&Spu::runSamples, &spu);
     tasks[GBA_SPU_SAMPLE] = std::bind(&Spu::runGbaSample, &spu);
+    tasks[GBA_SERIAL_DONE] = std::bind(&GbaSerial::finishTransfer, &gbaSerial);
     tasks[TIMER9_OVERFLOW0] = std::bind(&Timers::overflow, &timers[0], 0);
     tasks[TIMER9_OVERFLOW1] = std::bind(&Timers::overflow, &timers[0], 1);
     tasks[TIMER9_OVERFLOW2] = std::bind(&Timers::overflow, &timers[0], 2);
@@ -624,6 +625,7 @@ void Core::enterGbaMode() {
     interpreter[1].init();
     rtc.enterGbaMode();
     memory.writeGbaWaitCnt(0xFFFF, 0); // WAITCNT starts at 0
+    gbaSerial.reset();
 
     // Set VRAM blocks A and B to plain access mode
     // This is used by the GPU to access the VRAM borders
@@ -640,6 +642,7 @@ void Core::enterGbaMode() {
     interpreter[1].bios = &hleBios[2];
     interpreter[1].directBoot();
     memory.write<uint16_t>(1, 0x4000088, 0x200); // SOUNDBIAS
+    memory.write<uint16_t>(1, 0x4000134, 0x8000); // RCNT, as the BIOS's boot leaves it: General Purpose, all inputs
 }
 
 #ifdef STATE_DEBUG

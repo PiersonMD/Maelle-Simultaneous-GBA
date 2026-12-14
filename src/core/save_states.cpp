@@ -149,6 +149,7 @@ bool SaveStates::saveState(const std::string &path, const StateImage *image) {
     core->timers[1].saveState(file);
     core->wifi.saveState(file);
     core->slot2.saveState(file);
+    core->gbaSerial.saveState(file);
 
     // Write the picture if given, with its size and a tag at the very end, which loading never gets to
     if (image) {
@@ -215,6 +216,7 @@ bool SaveStates::loadState(const std::string &path) {
     core->timers[1].loadState(file, version);
     core->wifi.loadState(file, version);
     core->slot2.loadState(file, version);
+    core->gbaSerial.loadState(file, version);
     fclose(file);
 
     // Pick which CPUs run again now that their halt states are loaded; the core picked it before loading them, from

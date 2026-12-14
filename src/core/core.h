@@ -50,6 +50,7 @@
 #include "io/dsi_gpio.h"
 #include "io/dsi_camera.h"
 #include "io/dsi_dsp.h"
+#include "io/gba_serial.h"
 #include "io/i2c.h"
 #include "io/input.h"
 #include "io/ipc.h"
@@ -127,6 +128,7 @@ enum SchedTask {
     DSP_HLE_FINISH,
     ARM7_VCOUNT_WAKE,
     ENTER_GBA_MODE,
+    GBA_SERIAL_DONE,
     MAX_TASKS
 };
 
@@ -208,6 +210,7 @@ public:
     Gpu2D gpu2D[2];
     Gpu3D gpu3D;
     Gpu3DRenderer gpu3DRenderer;
+    GbaSerial gbaSerial;
     HleBios hleBios[3];
     I2c i2c;
     Input input;
