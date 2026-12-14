@@ -524,6 +524,7 @@ void Core::loadState(FILE *file, uint32_t) {
     fread(&gbaMode, sizeof(gbaMode), 1, file);
     fread(&globalCycles, sizeof(globalCycles), 1, file);
     syncEnd = globalCycles;
+    ipcSyncEnd = globalCycles;
 
     // Reset the scheduler and refill it with loaded events
     events.clear();
@@ -592,6 +593,7 @@ void Core::resetCycles() {
     spi.resetCycles();
     dsiMic.resetCycles();
     dsiDsp.resetCycles();
+    ipcSyncEnd = std::max(int32_t(ipcSyncEnd - globalCycles), 0);
     globalCycles -= globalCycles;
     schedule(RESET_CYCLES, 0x7FFFFFFF);
 }

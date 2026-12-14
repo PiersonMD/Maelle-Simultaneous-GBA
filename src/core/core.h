@@ -261,6 +261,13 @@ public:
     // The size goes by the ARM7's cycles, which stay put while the ARM9 runs ahead, so a slice keeps the size it started
     // with; the interpreter's run loop works the limit out before each instruction, but compiled code only once a slice
     uint32_t sliceSize() const { return int32_t(syncEnd - interpreter[1].cycles) > 0 ? SYNC_SLICE : FAST_SLICE; }
+    // For a moment after the ARM7 writes IPCSYNC, the ARM9 reading it ends its slice soon, see Ipc::readIpcSync
+    uint32_t ipcSyncEnd = 0;
+    // Ends the ARM9's current slice by the time it's a short slice ahead of the ARM7, if it would run further
+    void shortenSlice() {
+        uint32_t limit = interpreter[1].cycles + SYNC_SLICE;
+        if (int32_t(limit - sliceLimit) < 0) sliceLimit = limit;
+    }
 
     // Compiled ARM7 code stops before reaching this, which is just before the ARM9 is due
     uint32_t arm7Limit = 0;

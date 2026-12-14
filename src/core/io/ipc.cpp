@@ -37,9 +37,22 @@ void Ipc::loadState(FILE *file, uint32_t) {
     SaveStates::readFifo(fifos[1], file);
 }
 
+uint16_t Ipc::readIpcSync(bool arm7) {
+    // With fast timing, the ARM9 can run a slice ahead of the ARM7, so when it reads IPCSYNC soon after the ARM7 wrote
+    // it, end its slice soon and let the ARM7 catch up; the SDK's boot handshake has the ARM7 write a value, wait about
+    // 1000 cycles in the BIOS and start over if the ARM9 hasn't echoed it, and an ARM9 that had already run most of a
+    // slice past the write answered too late for Lux-Pain with the HLE BIOS, leaving the ARM7 stuck in the handshake and
+    // the screen blank. Some games poll IPCSYNC on the ARM9 constantly, or write it often on the ARM7, but none of
+    // those tried do both, so this only runs in handshakes like that one
+    if (!arm7 && Settings::fastTiming && int32_t(core->ipcSyncEnd - core->globalCycles) > 0)
+        core->shortenSlice();
+    return ipcSync[arm7];
+}
+
 void Ipc::writeIpcSync(bool arm7, uint16_t mask, uint16_t value) {
     // Write to one of the IPCSYNC registers
     mask &= 0x4F00;
+    if (arm7 && Settings::fastTiming) core->ipcSyncEnd = core->globalCycles + Core::SYNC_WINDOW;
     ipcSync[arm7] = (ipcSync[arm7] & ~mask) | (value & mask);
 
     // The ARM7 clearing its value ends the DSi launcher's last handshake, after which it no longer needs all of RAM
