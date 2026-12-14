@@ -351,6 +351,17 @@ private:
         uint32_t paletteChanges; // Palette mapping changes when the data was hashed
     };
     std::unordered_map<uint32_t, PaletteHash> paletteHashes;
+
+    // Palette formats' color tables are shared the same way, by palette address, format and transparent0, and worked out
+    // again only when the palette's hash changes: a game fading its palettes, like Bowser's Inside Story's flashes, has
+    // every texture decoded each frame, and a 256-color table took 4 times as long as an 8x8 texture's texels
+    struct PaletteTable {
+        uint64_t hash;
+        uint32_t frame;
+        bool valid;
+        uint32_t table[256];
+    };
+    std::unordered_map<uint32_t, PaletteTable> paletteTables;
     static const int EXPIRE_SLICES = 16; // How many frames it takes to look at every cached texture and hash for expiry
     int expireSlice = 0;
     std::vector<uint64_t> expired;
@@ -777,6 +788,7 @@ void Gpu3DWiiU::freeTextures() {
     expire(textures, [&](CachedTexture &cached) { if (cached.texture) releaseTexture(cached.texture); });
     expire(texelHashes, [](TexelHash&) {});
     expire(paletteHashes, [](PaletteHash&) {});
+    expire(paletteTables, [](PaletteTable&) {});
 
     // Size the pool once a game is running; finding malloc's free memory walks all its free blocks, which is slow
 #ifndef GPU_NO_TEXTURE_POOL
@@ -865,6 +877,7 @@ void Gpu3DWiiU::dropTextures() {
     textures.clear();
     texelHashes.clear();
     paletteHashes.clear();
+    paletteTables.clear();
     for (auto &sizes: pool) {
         for (GX2Texture *texture: sizes.second) {
             free(texture->surface.image);
@@ -950,16 +963,29 @@ GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon,
         cached.texture = texture;
     }
 
-    // Decode the texture into it, with rows at its pitch
+    // Decode the texture into it, with rows at its pitch, through its palette's shared color table if it has one
     HB_TICK_TIMER(hbDecode);
-    renderer->decodeTexture(polygon, (uint32_t*)texture->surface.image, texture->surface.pitch);
+    PaletteTable *table = nullptr;
+    uint8_t fmt = polygon->textureFmt;
+    if (fmt != 0 && fmt != 5 && fmt != 7) {
+        table = &paletteTables[polygon->paletteAddr | (fmt << 17) | (polygon->transparent0 << 20)];
+        if (!table->valid || table->hash != paletteHash) {
+            renderer->decodePaletteTable(polygon, table->table);
+            table->hash = paletteHash;
+            table->valid = true;
+        }
+        table->frame = frameCount;
+    }
+    renderer->decodeTexture(polygon, (uint32_t*)texture->surface.image, texture->surface.pitch, table ? table->table : nullptr);
     HB_ADD_TICKS(HB_GPU_TEX_DECODE_US, hbDecode);
     HB_INC(HB_GPU_TEX_DECODES);
 
     // If the mappings changed while it was hashed and decoded, the two may have read different data, so make the next
-    // check decode it again rather than keep a decode that might not match its hash
-    if (memory.textureMapChanges != texelChanges || memory.paletteMapChanges != paletteChanges)
+    // check decode it again rather than keep a decode that might not match its hash, and the table be worked out again
+    if (memory.textureMapChanges != texelChanges || memory.paletteMapChanges != paletteChanges) {
         cached.paletteHash = ~cached.paletteHash;
+        if (table) table->valid = false;
+    }
 
     // Invalidating it adds a GPU command, so that waits until the frame is drawn while holding GX2
     updated.push_back(texture);

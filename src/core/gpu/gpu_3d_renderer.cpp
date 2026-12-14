@@ -885,40 +885,58 @@ bool Gpu3DRenderer::textureBounds(_Polygon *polygon, int shift, int32_t bounds[4
     return true;
 }
 
-void Gpu3DRenderer::decodeTexture(_Polygon *polygon, uint32_t *out, int pitch) {
-    // Decode a polygon's whole texture for a hardware renderer, as 8-bit RGBA with red in the top byte, with rows pitch
-    // texels apart; channels are expanded from 6 bits by repeating their top bits, so full values stay full
-    auto expand = [](uint32_t texel) {
-        uint32_t r = (texel >> 0) & 0x3F, g = (texel >> 6) & 0x3F, b = (texel >> 12) & 0x3F, a = (texel >> 18) & 0x3F;
-        return (((r << 2) | (r >> 4)) << 24) | (((g << 2) | (g >> 4)) << 16) | (((b << 2) | (b >> 4)) << 8) |
-            ((a << 2) | (a >> 4));
-    };
+// Hardware renderers' texels are 8-bit RGBA with red in the top byte; channels are expanded from 6 bits by repeating
+// their top bits, so full values stay full
+static inline uint32_t expandTexel(uint32_t texel) {
+    uint32_t r = (texel >> 0) & 0x3F, g = (texel >> 6) & 0x3F, b = (texel >> 12) & 0x3F, a = (texel >> 18) & 0x3F;
+    return (((r << 2) | (r >> 4)) << 24) | (((g << 2) | (g >> 4)) << 16) | (((b << 2) | (b >> 4)) << 8) |
+        ((a << 2) | (a >> 4));
+}
+
+static const uint8_t paletteTexelBits[] = { 0, 8, 2, 4, 8, 0, 8, 0 };
+
+void Gpu3DRenderer::decodePaletteTable(_Polygon *polygon, uint32_t *table) {
+    // Work out every index's color for a palette format, as decodeTexture uses it; it depends only on the palette data,
+    // the format and transparent0, so a hardware renderer can share one table between textures using the same palette
+    uint8_t fmt = polygon->textureFmt, bits = paletteTexelBits[fmt];
+    uint8_t *palette = getPalette(polygon->paletteAddr);
+    for (int i = 0; i < (1 << bits); i++) {
+        // The same colors readTexture gives for each index
+        uint32_t texel;
+        if (!palette)
+            texel = 0;
+        else if (fmt == 1)
+            texel = rgba5ToRgba6((((i >> 5) * 4 + (i >> 5) / 2) << 15) | (U8TO16(palette, (i & 0x1F) * 2) & ~BIT(15)));
+        else if (fmt == 6)
+            texel = rgba5ToRgba6(((i >> 3) << 15) | (U8TO16(palette, (i & 0x07) * 2) & ~BIT(15)));
+        else if (polygon->transparent0 && i == 0)
+            texel = 0;
+        else
+            texel = rgba5ToRgba6((0x1F << 15) | U8TO16(palette, i * 2));
+        table[i] = expandTexel(texel);
+    }
+}
+
+void Gpu3DRenderer::decodeTexture(_Polygon *polygon, uint32_t *out, int pitch, const uint32_t *table) {
+    // Decode a polygon's whole texture for a hardware renderer, as expandTexel gives, with rows pitch texels apart
+    auto expand = expandTexel;
 
     // Palette formats are decoded through a table of every index's color, a row at a time; games that animate palettes
-    // need these decoded again every frame
-    static const uint8_t texelBits[] = { 0, 8, 2, 4, 8, 0, 8, 0 };
-    uint8_t fmt = polygon->textureFmt, bits = texelBits[fmt];
+    // need these decoded again every frame. The caller can pass the table, shared by textures with the same palette
+    uint8_t fmt = polygon->textureFmt, bits = paletteTexelBits[fmt];
     if (bits) {
-        uint8_t *palette = getPalette(polygon->paletteAddr);
-        uint32_t table[256];
-        for (int i = 0; i < (1 << bits); i++) {
-            // The same colors readTexture gives for each index
-            uint32_t texel;
-            if (!palette)
-                texel = 0;
-            else if (fmt == 1)
-                texel = rgba5ToRgba6((((i >> 5) * 4 + (i >> 5) / 2) << 15) | (U8TO16(palette, (i & 0x1F) * 2) & ~BIT(15)));
-            else if (fmt == 6)
-                texel = rgba5ToRgba6(((i >> 3) << 15) | (U8TO16(palette, (i & 0x07) * 2) & ~BIT(15)));
-            else if (polygon->transparent0 && i == 0)
-                texel = 0;
-            else
-                texel = rgba5ToRgba6((0x1F << 15) | U8TO16(palette, i * 2));
-            table[i] = expand(texel);
+        uint32_t ownTable[256];
+        if (!table) {
+            decodePaletteTable(polygon, ownTable);
+            table = ownTable;
         }
         // Texel data can span two slots, like a 512x512 texture, so each row is read from its own pointer, and a row
         // split between slots is read a texel at a time
         uint32_t mask = (1 << bits) - 1, perByte = 8 / bits, rowBytes = polygon->sizeS / perByte;
+
+        // Rows are whole cache blocks of 8 texels, so each block is claimed before it's filled, and writing it doesn't
+        // read the old contents from memory first; small textures like 8x8 tiles otherwise spend most of their time there
+        bool claim = !((uintptr_t)out & 31) && !(pitch & 7);
         for (int t = 0; t < polygon->sizeT; t++) {
             uint32_t *row = &out[t * pitch];
             uint32_t rowAddr = polygon->textureAddr + t * rowBytes;
@@ -931,6 +949,8 @@ void Gpu3DRenderer::decodeTexture(_Polygon *polygon, uint32_t *out, int pitch) {
                 for (int s = 0; s < polygon->sizeS; s++) row[s] = expand(0);
                 continue;
             }
+            if (claim)
+                for (int s = 0; s < polygon->sizeS; s += 8) claimBlock(&row[s]);
             for (int s = 0; s < polygon->sizeS; s += perByte) {
                 uint8_t byte = *src++;
                 for (uint32_t k = 0; k < perByte; k++)

@@ -89,7 +89,8 @@ public:
     bool textureBounds(_Polygon *polygon, int shift, int32_t bounds[4]);
     void prepareSoftware();
     void getSpan(int line, int polygonIndex, Span &span);
-    void decodeTexture(_Polygon *polygon, uint32_t *out, int pitch);
+    void decodePaletteTable(_Polygon *polygon, uint32_t *table);
+    void decodeTexture(_Polygon *polygon, uint32_t *out, int pitch, const uint32_t *table = nullptr);
     uint32_t *hardwareLine(int line) { return allocBuffers() ? &framebuffer[0][line * 256 * 2] : nullptr; }
     void setHardwareBuffer(uint32_t *buffer) { hardwareBuffer = buffer; }
     void setHardwareNative(uint32_t *buffer) { hardwareNative = buffer; }
