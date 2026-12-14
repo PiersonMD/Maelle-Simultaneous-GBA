@@ -317,13 +317,17 @@ bool Rtc::readRegister(uint8_t index) {
         case 1: // Control
             return (control >> (writeCount & 7)) & BIT(0);
 
-        case 2: // Date and time
+        case 2: { // Date and time, with bits past its 7 bytes read as 0 like the NDS RTC's
             if (writeCount == 8) updateDateTime(dateTime);
-            return (dateTime[(writeCount / 8) - 1] >> (writeCount % 8)) & BIT(0);
+            int byte = (writeCount / 8) - 1;
+            return byte < 7 && ((dateTime[byte] >> (writeCount % 8)) & BIT(0));
+        }
 
-        case 3: // Time
+        case 3: { // Time, the last 3 bytes of the date and time
             if (writeCount == 8) updateDateTime(dateTime);
-            return (dateTime[(writeCount / 8) - 5] >> (writeCount % 8)) & BIT(0);
+            int byte = (writeCount / 8) - 1;
+            return byte < 3 && ((dateTime[byte + 4] >> (writeCount % 8)) & BIT(0));
+        }
 
         default:
             LOG_WARN("Read from unknown GBA RTC register: %d\n", index);

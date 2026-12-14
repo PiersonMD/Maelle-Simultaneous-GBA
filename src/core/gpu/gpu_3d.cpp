@@ -1519,7 +1519,9 @@ void Gpu3D::normalCmd(uint32_t param) {
             if (shininessLevel > (1 << 12)) shininessLevel = (1 << 12);
             shininessLevel = (shininessLevel * shininessLevel) >> 12;
 
-            if (shininessEnabled) shininessLevel = shininess[shininessLevel >> 5] << 4;
+            // The table has 128 entries for levels 0 to just under 1.0; GBATEK doesn't say what a level of exactly 1.0
+            // reads, so it takes the last entry, as a disabled table's linear ramp ends at its top
+            if (shininessEnabled) shininessLevel = shininess[std::min(shininessLevel >> 5, 127)] << 4;
 
             int r = (savedVertex.color >> 0) & 0x3F;
             int g = (savedVertex.color >> 6) & 0x3F;
