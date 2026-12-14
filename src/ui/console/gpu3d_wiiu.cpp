@@ -1848,6 +1848,34 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     top = std::min<int>(top, v.y);
                     bottom = std::max<int>(bottom, v.y);
                 }
+                // At high resolution, flat polygons keep their texture within the texels the DS reads, which the band
+                // shaders below can't, so a flat polygon whose triangles would crease its texture is drawn a row at a
+                // time too, however many texels a pixel it has. Plasma's lightning in Pokemon Black 2 is drawn with quads
+                // narrowing to a pixel or two at one end, whose triangles were a thin line along the bolt and one with
+                // the texture far from where the DS's rows put it
+                if (shift && flat && slanted && !sized) {
+                    int left = vertex(0).x, right = left;
+                    for (int k = 1; k < polygon->size; k++) {
+                        left = std::min<int>(left, vertex(k).x);
+                        right = std::max<int>(right, vertex(k).x);
+                    }
+                    if (std::max(right - left, bottom - top) >= (8 << shift)) {
+                        PolygonFloats pf;
+                        for (int k = 0; k < polygon->size; k++) {
+                            Vertex &v = vertex(k);
+                            pf.x[k] = float(v.x);
+                            pf.y[k] = float(v.y);
+                            pf.w[k] = (v.w > 0) ? float(v.w) : 1.0f;
+                            pf.s[k] = v.s / 16.0f;
+                            pf.t[k] = v.t / 16.0f;
+                            for (int c = 0; c < 3; c++)
+                                pf.c[c][k] = float((v.color >> (c * 6)) & 0x3F);
+                        }
+                        float score[10];
+                        sized = score[fanScores(polygon->size, pf, score)] > 0.125f;
+                    }
+                }
+
                 // With anti-aliasing like the DS, rows can take 3 quads, for the edge pixels on each side and the middle
                 int rows = bottom - top + 1, quads = (dsAntiAlias && !translucent) ? 3 : 1;
 #ifdef GPU_NO_STRIPS
