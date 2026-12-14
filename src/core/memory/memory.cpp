@@ -1029,8 +1029,14 @@ template <typename T> T Memory::readFallback(bool arm7, uint32_t address) {
     else if (core->gbaMode) { // GBA
         switch (address & 0xFF000000) {
         case 0x0000000: // GBA BIOS (only readable when executing; otherwise returns last value)
-            if (address < 0x4000)
-                data = &gbaBios[(core->interpreter[1].getPC() < 0x4000) ? (gbaBiosAddr = address) : gbaBiosAddr];
+            if (address < 0x4000) {
+                if (core->interpreter[1].getPC() < 0x4000) {
+                    data = &gbaBios[gbaBiosAddr = address];
+                    break;
+                }
+                // From outside the BIOS, smaller reads take their bytes of the last word from the address's low bits
+                return U8TO32(gbaBios, gbaBiosAddr & ~0x3) >> ((address & 0x3) * 8);
+            }
             break;
 
         case 0x4000000: // I/O registers
