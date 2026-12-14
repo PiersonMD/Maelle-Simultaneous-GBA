@@ -623,6 +623,7 @@ void Core::enterGbaMode() {
     memory.updateMap7(0x00000000, 0xFFFFFFFF);
     interpreter[1].init();
     rtc.enterGbaMode();
+    memory.writeGbaWaitCnt(0xFFFF, 0); // WAITCNT starts at 0
 
     // Set VRAM blocks A and B to plain access mode
     // This is used by the GPU to access the VRAM borders

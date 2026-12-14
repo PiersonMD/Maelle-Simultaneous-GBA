@@ -56,6 +56,11 @@ public:
     static const int CLEAN_LINES = 64;
     uintptr_t cleanLines[CLEAN_LINES] = {};
 
+    // GBA wait states: WAITCNT, and the extra cycles a sequential 16-bit and 32-bit code fetch takes in each region
+    uint16_t gbaWaitCnt = 0;
+    uint8_t gbaFetchWait[2][16] = {};
+    void writeGbaWaitCnt(uint16_t mask, uint16_t value);
+
     uint8_t palette[0x800] = {}; // 2KB palette
     uint8_t oam[0x800] = {}; // 2KB OAM
     uint8_t *engAExtPal[5] = {};

@@ -162,6 +162,7 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
             if (!cycles) cycles = arm.runOpcode();
             if (shift < 0 || (!_arm7 && arm.fullSpeedItcm && itcm(pc))) cycles = arm.dsiCycles(cycles);
             else if (shift) cycles = arm.arm7Cycles(cycles, pc);
+            else if (_arm7) cycles += core.memory.gbaFetchWait[!(arm.cpsr & BIT(5))][(pc >> 24) & 0xF];
             arm.cycles = (core.globalCycles += cycles);
             if (!_arm7) EP_INC(EC_INTERP9);
         }

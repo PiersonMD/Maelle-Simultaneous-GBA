@@ -143,6 +143,9 @@ void Memory::saveState(FILE *file) {
         fwrite(&cardPowerOffDelay, sizeof(cardPowerOffDelay), 1, file);
         fwrite(&cardPowerOffs, sizeof(cardPowerOffs), 1, file);
     }
+
+    // Write GBA state data to the file
+    fwrite(&gbaWaitCnt, sizeof(gbaWaitCnt), 1, file);
 }
 
 Memory::Memory(Core *core): core(core) {
@@ -163,7 +166,7 @@ void Memory::allocRam(bool dsi) {
     ramSize = size;
 }
 
-void Memory::loadState(FILE *file, uint32_t) {
+void Memory::loadState(FILE *file, uint32_t version) {
     // Read DS state data from the file, after making room in case it's from DSi mode
     pollSeen = 0;
     allocRam(core->dsiMode);
@@ -215,6 +218,13 @@ void Memory::loadState(FILE *file, uint32_t) {
         fread(&cardPowerOffDelay, sizeof(cardPowerOffDelay), 1, file);
         fread(&cardPowerOffs, sizeof(cardPowerOffs), 1, file);
     }
+
+    // Read GBA state data from the file; states from before WAITCNT was kept get 4317h, the setting GBATEK names as
+    // the one commercial games use, until the game writes it again
+    uint16_t waitCnt = 0x4317;
+    if (version >= 25)
+        fread(&waitCnt, sizeof(waitCnt), 1, file);
+    writeGbaWaitCnt(0xFFFF, waitCnt);
 
     // Update mapped memory
     updateMap9(0x00000000, 0xFFFFFFFF);
@@ -1947,6 +1957,7 @@ template <typename T> T Memory::ioReadGba(uint32_t address) {
             DEF_IO16(0x4000132, data = core->input.readKeyCnt(1)) // KEYCNT
             DEF_IO16(0x4000200, data = core->interpreter[1].readIe(0)) // IE
             DEF_IO16(0x4000202, data = core->interpreter[1].readIrf(0)) // IF
+            DEF_IO16(0x4000204, data = gbaWaitCnt) // WAITCNT
             DEF_IO08(0x4000208, data = core->interpreter[1].readIme()) // IME
             DEF_IO08(0x4000300, data = core->interpreter[1].readPostFlg()) // POSTFLG
             DEF_IO16(0x80000C4, data = core->rtc.readGpData()) // GP_DATA
@@ -2833,6 +2844,7 @@ template <typename T> void Memory::ioWriteGba(uint32_t address, T value) {
             DEF_IO16(0x4000200, core->interpreter[1].writeIe(0, IOWR_PARAMS)) // IE
             DEF_IO16(0x4000202, core->interpreter[1].writeIrf(0, IOWR_PARAMS)) // IF
             DEF_IO16(0x4000132, core->input.writeKeyCnt(1, IOWR_PARAMS)) // KEYCNT
+            DEF_IO16(0x4000204, writeGbaWaitCnt(IOWR_PARAMS)) // WAITCNT
             DEF_IO08(0x4000208, core->interpreter[1].writeIme(IOWR_PARAMS8)) // IME
             DEF_IO08(0x4000300, core->interpreter[1].writePostFlg(IOWR_PARAMS8)) // POSTFLG
             DEF_IO08(0x4000301, writeGbaHaltCnt(IOWR_PARAMS8)) // HALTCNT
@@ -2953,6 +2965,24 @@ void Memory::writeHaltCnt(uint8_t value) {
         core->interpreter[1].halt(2);
         break;
     }
+}
+
+void Memory::writeGbaWaitCnt(uint16_t mask, uint16_t value) {
+    // Write to the GBA's WAITCNT register; bit 15 (the cartridge type) is read-only
+    mask &= 0x5FFF;
+    gbaWaitCnt = (gbaWaitCnt & ~mask) | (value & mask);
+
+    // Work out the extra cycles of a sequential code fetch in each region, from GBATEK: on-board WRAM has 2 wait
+    // states, palettes and VRAM none for 16 bits, and the three ROM areas their second access times from WAITCNT;
+    // a 32-bit fetch over the 16-bit buses is two accesses
+    uint8_t (&w16)[16] = gbaFetchWait[0], (&w32)[16] = gbaFetchWait[1];
+    memset(gbaFetchWait, 0, sizeof(gbaFetchWait));
+    w16[0x2] = 2, w32[0x2] = 5;
+    w32[0x5] = w32[0x6] = 1;
+    uint8_t s0 = (gbaWaitCnt & BIT(4)) ? 1 : 2, s1 = (gbaWaitCnt & BIT(7)) ? 1 : 4, s2 = (gbaWaitCnt & BIT(10)) ? 1 : 8;
+    w16[0x8] = w16[0x9] = s0, w32[0x8] = w32[0x9] = s0 * 2 + 1;
+    w16[0xA] = w16[0xB] = s1, w32[0xA] = w32[0xB] = s1 * 2 + 1;
+    w16[0xC] = w16[0xD] = s2, w32[0xC] = w32[0xD] = s2 * 2 + 1;
 }
 
 void Memory::writeGbaHaltCnt(uint8_t value) {
