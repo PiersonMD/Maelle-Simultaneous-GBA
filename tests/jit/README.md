@@ -93,8 +93,8 @@ way is compared with the first. Options are:
   runs with it aren't expected to match each other
 - `worker3d` to execute geometry commands on a worker thread, as the console does, instead of as they're taken from the FIFO
 - `vramstress` to run only a test of VRAM reads from another thread during VRAM bank changes, which ignores the frame count
-  and exits as soon as it's done, or crashes if a read can follow a mapping that's only partly there. Planted bug 114 removes
-  what stops that, so `--mutate 114` with this option should crash; `mutate.sh` doesn't run it, since it runs the cases above. Planted bug 115 breaks ADPCM sound for both the interpreter and generated code, so check it by comparing an `audio` run against one without it, and planted bug 116 stops the ring's output from
+  and exits as soon as it's done, or crashes if a read can follow a mapping that's only partly there. Planted bug 113 removes
+  what stops that, so `--mutate 113` with this option should crash; `mutate.sh` doesn't run it, since it runs the cases above. Planted bug 114 breaks ADPCM sound for both the interpreter and generated code, so check it by comparing an `audio` run against one without it, and planted bug 115 stops the ring's output from
   interpolating, which only `ring`'s hash shows, the same way
 - `romtest=file` to run `tests/rom`'s ROM, saving its results there and stopping when it's done; it needs the registers the
   ROM talks to, so build with `JIT_TEST_CFLAGS=-DROM_TEST`. The frames differ from run to run, since the ROM times itself

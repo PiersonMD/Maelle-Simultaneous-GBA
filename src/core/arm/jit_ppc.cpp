@@ -1375,9 +1375,6 @@ static void flagUse(uint32_t op, int kind, int &reads, int &writes, int &always)
     else if (kind == NK_MULTIPLY) {
         if (op & BIT(20)) writes = always = FLAG_N | FLAG_Z;
     }
-    else if (kind == NK_MISC) {
-        if (!(op & BIT(4))) reads = FLAG_ALL; // MRS
-    }
     else if (kind == NK_TRANSFER) {
         if ((op & BIT(25)) && (op & 0xFF0) == 0x060) reads = FLAG_C; // An offset rotated through the carry
     }

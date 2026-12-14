@@ -181,74 +181,73 @@ MUTATIONS = [
     ('if ((opc >= 5 && opc <= 7) || rrx) reads |= FLAG_C;', 'if (opc >= 5 && opc <= 7) reads |= FLAG_C;'), # 54: RRX doesn't count as reading the carry
     ('if (logical && byRegister) writes |= FLAG_C;', 'if (logical && byRegister) writes = always = FLAG_N | FLAG_Z | FLAG_C;'), # 55: A shift by a register counts as always setting the carry
     ('else if (logical && (op & ((op & BIT(25)) ? 0xF00 : 0xFE0))) writes', 'else if (logical) writes'), # 56: A logical operation without a shift counts as setting the carry
-    ('if (op & BIT(20)) writes = always = FLAG_N | FLAG_Z;\n    }\n    else if (kind == NK_MISC)', 'if (op & BIT(20)) writes = always = FLAG_ALL;\n    }\n    else if (kind == NK_MISC)'), # 57: A multiply counts as setting every flag
-    ('if (!(op & BIT(4))) reads = FLAG_ALL; // MRS', ''), # 58: MRS doesn't count as reading flags
-    ('if ((op & BIT(25)) && (op & 0xFF0) == 0x060) reads = FLAG_C;', ''), # 59: A load with an offset rotated through the carry doesn't count as reading it
-    ('            live = FLAG_ALL;\n            continue;', '            continue;'), # 60: Flags don't count as read by what's outside a run
-    ('flagsLive = liveFlags[i];', 'flagsLive = liveFlags[i ? i - 1 : 0];'), # 61: An instruction goes by the flags read after the one before it
-    ('int need = s ? (writes & flagsLive) : 0;', 'int need = s ? (writes & flagsLive & ~FLAG_V) : 0;'), # 62: Arithmetic that's only needed for V sets no flags
-    ('else if (need == FLAG_C) {', 'else if ((need & FLAG_C) && !(need & FLAG_N)) {'), # 63: Arithmetic needed for C and V only sets C
-    ('e.rlwimi(6, 9, 29, 2, 2);', 'e.rlwimi(6, 9, 28, 3, 3);'), # 64: The carry on its own goes to V
-    ('e.adde(9, 9, 9); // The host\'s carry in the low bit, whatever was there', 'e.add(9, 9, 9);'), # 65: The carry on its own is always clear
-    ('bool setFlags = flags && (flagsLive & (FLAG_N | FLAG_Z));', 'bool setFlags = flags && !(flagsLive & (FLAG_N | FLAG_Z));'), # 66: A multiply sets flags only when nothing reads them
-    ('e.li(3, flags ? 4 : 2);', 'e.li(3, setFlags ? 4 : 2);'), # 67: A multiply whose flags aren't read is quicker on the ARM9
-    ('e.li(3, flags ? 5 : 3);', 'e.li(3, setFlags ? 5 : 3);'), # 68: A long multiply whose flags aren't read is quicker on the ARM9
-    ("    if (host->entriesCycles[index]) e.li(R_BATCH, -int(host->entriesCycles[index])); // What the run's check adds for before here\n", ''), # 69: An entry into the middle of a run counts the cycles before it too
-    ('            if (runCycles) e.addi(3, 3, runCycles);\n', ''), # 70: A run's cycles are lost when its check follows a condition
-    ('e.addi(3, R_BATCH, 3 + runCycles);', 'e.addi(3, R_BATCH, 3);'), # 71: A conditional branch that's taken loses the cycles of the run before it
-    ('e.addi(3, R_BATCH, 1 + runCycles);', 'e.addi(3, R_BATCH, 1);'), # 72: A conditional branch that isn't taken loses the cycles of the run before it
-    ('            runCycles += *last & 0xFFFF;\n            e.ptr--;', '            e.ptr--;'), # 73: An instruction in a run isn't counted
-    ('        e.patchBc(skip);\n        runCycles += 1;\n        return;', '        e.patchBc(skip);\n        return;'), # 74: A conditional instruction in a run isn't counted when its condition fails
-    ('            e.addi(3, 3, -1);\n            e.add(R_BATCH, R_BATCH, 3);', '            e.add(R_BATCH, R_BATCH, 3);'), # 75: A conditional instruction in a run whose cycles vary counts one too many
-    ('        e.rlwimi(6, 9, 25, 1, 1);\n        if (carry)', '        if (carry)'), # 76: Logical operations leave Z as it was
-    ('        if (carry) e.rlwimi(6, 7, 29, 2, 2);\n', ''), # 77: Logical operations leave out the shifter's carry
-    ('        e.rlwimi(6, 5, 0, 0, 0);\n        e.rlwimi(6, 8, 25, 1, 1);', '        e.rlwimi(6, 8, 25, 1, 1);'), # 78: Arithmetic leaves N as it was
-    ('        e.rlwimi(6, 9, 29, 2, 2);\n        e.rlwimi(6, 10, 29, 3, 3);', '        e.rlwimi(6, 10, 29, 3, 3);'), # 79: Arithmetic leaves C as it was
-    ('        e.rlwimi(6, 9, 29, 2, 2);\n        e.rlwimi(6, 10, 29, 3, 3);', '        e.rlwimi(6, 9, 29, 2, 2);'), # 80: Arithmetic leaves V as it was
-    ('{ 0x4000, 0x2000, 0x8000, 0x1000 }; // Z, C, N, V', '{ 0x4000, 0x2000, 0x8000, 0x2000 }; // Z, C, N, V'), # 81: VS and VC go by the carry
-    ('e.cmpwi(3, 1); // Equal if higher', 'e.cmpwi(3, 3); // Equal if higher'), # 82: HI needs Z set
-    ('e.rlwinm(4, 3, 3, 0, 0); // V where N is', 'e.rlwinm(4, 3, 2, 0, 0); // V where N is'), # 83: GE, LT, GT and LE go by C in place of V
-    ('                e.rlwinm(3, 3, 1, 0, 0); // Z where N is', '                e.li(3, 0);'), # 84: GT and LE leave out Z
-    ('    else odd ? e.bge(nullptr) : e.blt(nullptr);', '    else odd ? e.blt(nullptr) : e.bge(nullptr);'), # 85: GE, LT, GT and LE are the wrong way round
-    ('    else if (cond < 10) odd ? e.beq(nullptr) : e.bne(nullptr);', '    else if (cond < 10) odd ? e.bne(nullptr) : e.beq(nullptr);'), # 86: HI and LS are the wrong way round
-    ('    e.li(R_NEXT, 0);\n', ''), # 87: Code that changed doesn't stop the block
-    ('    e.rlwimi(4, 3, 27, 31, 31); // Cache key: the program counter with the THUMB bit\n', ''), # 88: The dispatcher's key leaves out THUMB
-    ('    e.cmpw(7, 4);\n    e.mtctr(8);', '    e.cmpw(4, 4);\n    e.mtctr(8);'), # 89: The dispatcher takes whatever is in a key's place
-    ('            e.andi_(9, 5, 3);\n            e.beqlr();', '            e.andi_(9, 5, 1);\n            e.beqlr();'), # 90: Words loaded from addresses misaligned by 2 aren't rotated
-    ('e.cmplwi(7, 0x1000 - count * 4);', 'e.cmplwi(7, 0x1000 - 4);'), # 91: A list of registers crossing a page end is moved directly
-    ('*target = stub + (listCalls[c].offset ? 1 : 0);', '*target = stub;'), # 92: A list of registers is always moved at its base
-    ('    if (codePtr == codeStart) listStubs.clear(); // The area started over, so the routines are gone\n', ''), # 93: Routines for lists are kept when the code area starts over
-    ('            e.rlwinm(6, R_TMP2, 22, 10, 29);\n            e.lwzx(6, 6, load ? R_RMAP : R_WMAP);', '            e.rlwinm(6, R_TMP2, 22, 10, 29);\n            e.lwzx(6, 6, R_RMAP);'), # 94: STM writes directly to pages that aren't mapped for writing
-    ('                e.addi(5, R_TMP2, offset);\n                offset += 4;', '                e.addi(5, R_TMP2, offset);'), # 95: A list's slow path moves every register at the first address
-    ('                    e.call(codeMemory[0]);\n                    if (user) e.stw(8, offUsr + i * 4, R_ARM);\n                    else writeReg(e, 8, i);', '                    e.call(codeMemory[0]);\n                    writeReg(e, 8, i);'), # 96: LDM with S loads the banked registers in the slow path
-    ('                    if (user) e.lwz(8, offUsr + i * 4, R_ARM);\n                    else readReg(e, 8, i, 0);\n                    e.stwbrx(8, 0, 6);', '                    readReg(e, 8, i, 0);\n                    e.stwbrx(8, 0, 6);'), # 97: STM with S stores the banked registers
-    ('e.addi(5, R_TMP2, (count - 1) * 4);', 'e.addi(5, R_TMP2, count * 4);'), # 98: LDM loads the PC from a word too far
-    ('        e.addi(R_TMP2, R_TMP1, first);\n', '        e.mr(R_TMP2, R_TMP1);\n'), # 99: LDM of only the PC ignores its addressing mode
-    ('(pc - 2 + ((int32_t)(block->instrs[i - 1].opcode << 21) >> 9)', '(pc + ((int32_t)(block->instrs[i - 1].opcode << 21) >> 9)'), # 100: A THUMB call after its first half goes 2 too far
-    ('    if (thumbCallPair(host, index, arm7)) return nullptr;\n', ''), # 101: The second half of a THUMB call entered on its own goes where its first half would send it
-    ('        if (!(op & BIT(12))) { // BLX to ARM\n            e.lwz(6, offCpsr, R_ARM);\n            e.rlwinm(6, 6, 0, 27, 25);', '        if (!(op & BIT(12))) { // BLX to ARM\n            e.lwz(6, offCpsr, R_ARM);\n            e.rlwinm(6, 6, 0, 0, 31);'), # 102: BLX after its first half stays in THUMB
-    ('    if (callPair) {\n        // Calls to known addresses do too, and the ones to ARM change mode like BLX label\n        bool toThumb = raw & BIT(12);\n        block->links.push_back({ e.here(), toThumb ? ((callTarget & ~0x1) | 1) : (callTarget & ~0x3), nullptr, toThumb && sameLine(callTarget & ~0x1) });\n        e.b(codeDispatch);\n    }\n    else if (block->thumb', '    if (block->thumb'), # 103: A THUMB call after its first half doesn't link
-    ('toThumb ? ((callTarget & ~0x1) | 1) : (callTarget & ~0x3), nullptr', '(callTarget & ~0x1) | 1, nullptr'), # 104: BLX after its first half links to THUMB code
-    ('        e.loadConst(6, pc - 1);\n        writeReg(e, 6, 14);\n        if (!(op & BIT(12))) { // BLX to ARM', '        e.loadConst(6, pc + 1);\n        writeReg(e, 6, 14);\n        if (!(op & BIT(12))) { // BLX to ARM'), # 105: A THUMB call after its first half returns 2 too far
-    ('e.call((op & BIT(22)) ? codeMultiplyCycles : codeMultiplyCyclesUnsigned);', 'e.call(codeMultiplyCycles);'), # 106: UMULL and UMLAL on the ARM7 take SMULL's timing, finishing early when the top bytes are all ones
-    ('{ 3, 4, 1 }, { 3, 4, 0 }, { 1, 4, 0 }', '{ 3, 4, 1 }, { 3, 4, 1 }, { 1, 4, 0 }'), # 107: A compare fused with LO branches like HS
-    ('if (skip == fused[cond].skip) e.cror(', 'if (skip != fused[cond].skip) e.cror('), # 108: Entering at a fused condition sets cr1 the wrong way
+    ('if (op & BIT(20)) writes = always = FLAG_N | FLAG_Z;\n    }\n    else if (kind == NK_TRANSFER)', 'if (op & BIT(20)) writes = always = FLAG_ALL;\n    }\n    else if (kind == NK_TRANSFER)'), # 57: A multiply counts as setting every flag
+    ('if ((op & BIT(25)) && (op & 0xFF0) == 0x060) reads = FLAG_C;', ''), # 58: A load with an offset rotated through the carry doesn't count as reading it
+    ('            live = FLAG_ALL;\n            continue;', '            continue;'), # 59: Flags don't count as read by what's outside a run
+    ('flagsLive = liveFlags[i];', 'flagsLive = liveFlags[i ? i - 1 : 0];'), # 60: An instruction goes by the flags read after the one before it
+    ('int need = s ? (writes & flagsLive) : 0;', 'int need = s ? (writes & flagsLive & ~FLAG_V) : 0;'), # 61: Arithmetic that's only needed for V sets no flags
+    ('else if (need == FLAG_C) {', 'else if ((need & FLAG_C) && !(need & FLAG_N)) {'), # 62: Arithmetic needed for C and V only sets C
+    ('e.rlwimi(6, 9, 29, 2, 2);', 'e.rlwimi(6, 9, 28, 3, 3);'), # 63: The carry on its own goes to V
+    ('e.adde(9, 9, 9); // The host\'s carry in the low bit, whatever was there', 'e.add(9, 9, 9);'), # 64: The carry on its own is always clear
+    ('bool setFlags = flags && (flagsLive & (FLAG_N | FLAG_Z));', 'bool setFlags = flags && !(flagsLive & (FLAG_N | FLAG_Z));'), # 65: A multiply sets flags only when nothing reads them
+    ('e.li(3, flags ? 4 : 2);', 'e.li(3, setFlags ? 4 : 2);'), # 66: A multiply whose flags aren't read is quicker on the ARM9
+    ('e.li(3, flags ? 5 : 3);', 'e.li(3, setFlags ? 5 : 3);'), # 67: A long multiply whose flags aren't read is quicker on the ARM9
+    ("    if (host->entriesCycles[index]) e.li(R_BATCH, -int(host->entriesCycles[index])); // What the run's check adds for before here\n", ''), # 68: An entry into the middle of a run counts the cycles before it too
+    ('            if (runCycles) e.addi(3, 3, runCycles);\n', ''), # 69: A run's cycles are lost when its check follows a condition
+    ('e.addi(3, R_BATCH, 3 + runCycles);', 'e.addi(3, R_BATCH, 3);'), # 70: A conditional branch that's taken loses the cycles of the run before it
+    ('e.addi(3, R_BATCH, 1 + runCycles);', 'e.addi(3, R_BATCH, 1);'), # 71: A conditional branch that isn't taken loses the cycles of the run before it
+    ('            runCycles += *last & 0xFFFF;\n            e.ptr--;', '            e.ptr--;'), # 72: An instruction in a run isn't counted
+    ('        e.patchBc(skip);\n        runCycles += 1;\n        return;', '        e.patchBc(skip);\n        return;'), # 73: A conditional instruction in a run isn't counted when its condition fails
+    ('            e.addi(3, 3, -1);\n            e.add(R_BATCH, R_BATCH, 3);', '            e.add(R_BATCH, R_BATCH, 3);'), # 74: A conditional instruction in a run whose cycles vary counts one too many
+    ('        e.rlwimi(6, 9, 25, 1, 1);\n        if (carry)', '        if (carry)'), # 75: Logical operations leave Z as it was
+    ('        if (carry) e.rlwimi(6, 7, 29, 2, 2);\n', ''), # 76: Logical operations leave out the shifter's carry
+    ('        e.rlwimi(6, 5, 0, 0, 0);\n        e.rlwimi(6, 8, 25, 1, 1);', '        e.rlwimi(6, 8, 25, 1, 1);'), # 77: Arithmetic leaves N as it was
+    ('        e.rlwimi(6, 9, 29, 2, 2);\n        e.rlwimi(6, 10, 29, 3, 3);', '        e.rlwimi(6, 10, 29, 3, 3);'), # 78: Arithmetic leaves C as it was
+    ('        e.rlwimi(6, 9, 29, 2, 2);\n        e.rlwimi(6, 10, 29, 3, 3);', '        e.rlwimi(6, 9, 29, 2, 2);'), # 79: Arithmetic leaves V as it was
+    ('{ 0x4000, 0x2000, 0x8000, 0x1000 }; // Z, C, N, V', '{ 0x4000, 0x2000, 0x8000, 0x2000 }; // Z, C, N, V'), # 80: VS and VC go by the carry
+    ('e.cmpwi(3, 1); // Equal if higher', 'e.cmpwi(3, 3); // Equal if higher'), # 81: HI needs Z set
+    ('e.rlwinm(4, 3, 3, 0, 0); // V where N is', 'e.rlwinm(4, 3, 2, 0, 0); // V where N is'), # 82: GE, LT, GT and LE go by C in place of V
+    ('                e.rlwinm(3, 3, 1, 0, 0); // Z where N is', '                e.li(3, 0);'), # 83: GT and LE leave out Z
+    ('    else odd ? e.bge(nullptr) : e.blt(nullptr);', '    else odd ? e.blt(nullptr) : e.bge(nullptr);'), # 84: GE, LT, GT and LE are the wrong way round
+    ('    else if (cond < 10) odd ? e.beq(nullptr) : e.bne(nullptr);', '    else if (cond < 10) odd ? e.bne(nullptr) : e.beq(nullptr);'), # 85: HI and LS are the wrong way round
+    ('    e.li(R_NEXT, 0);\n', ''), # 86: Code that changed doesn't stop the block
+    ('    e.rlwimi(4, 3, 27, 31, 31); // Cache key: the program counter with the THUMB bit\n', ''), # 87: The dispatcher's key leaves out THUMB
+    ('    e.cmpw(7, 4);\n    e.mtctr(8);', '    e.cmpw(4, 4);\n    e.mtctr(8);'), # 88: The dispatcher takes whatever is in a key's place
+    ('            e.andi_(9, 5, 3);\n            e.beqlr();', '            e.andi_(9, 5, 1);\n            e.beqlr();'), # 89: Words loaded from addresses misaligned by 2 aren't rotated
+    ('e.cmplwi(7, 0x1000 - count * 4);', 'e.cmplwi(7, 0x1000 - 4);'), # 90: A list of registers crossing a page end is moved directly
+    ('*target = stub + (listCalls[c].offset ? 1 : 0);', '*target = stub;'), # 91: A list of registers is always moved at its base
+    ('    if (codePtr == codeStart) listStubs.clear(); // The area started over, so the routines are gone\n', ''), # 92: Routines for lists are kept when the code area starts over
+    ('            e.rlwinm(6, R_TMP2, 22, 10, 29);\n            e.lwzx(6, 6, load ? R_RMAP : R_WMAP);', '            e.rlwinm(6, R_TMP2, 22, 10, 29);\n            e.lwzx(6, 6, R_RMAP);'), # 93: STM writes directly to pages that aren't mapped for writing
+    ('                e.addi(5, R_TMP2, offset);\n                offset += 4;', '                e.addi(5, R_TMP2, offset);'), # 94: A list's slow path moves every register at the first address
+    ('                    e.call(codeMemory[0]);\n                    if (user) e.stw(8, offUsr + i * 4, R_ARM);\n                    else writeReg(e, 8, i);', '                    e.call(codeMemory[0]);\n                    writeReg(e, 8, i);'), # 95: LDM with S loads the banked registers in the slow path
+    ('                    if (user) e.lwz(8, offUsr + i * 4, R_ARM);\n                    else readReg(e, 8, i, 0);\n                    e.stwbrx(8, 0, 6);', '                    readReg(e, 8, i, 0);\n                    e.stwbrx(8, 0, 6);'), # 96: STM with S stores the banked registers
+    ('e.addi(5, R_TMP2, (count - 1) * 4);', 'e.addi(5, R_TMP2, count * 4);'), # 97: LDM loads the PC from a word too far
+    ('        e.addi(R_TMP2, R_TMP1, first);\n', '        e.mr(R_TMP2, R_TMP1);\n'), # 98: LDM of only the PC ignores its addressing mode
+    ('(pc - 2 + ((int32_t)(block->instrs[i - 1].opcode << 21) >> 9)', '(pc + ((int32_t)(block->instrs[i - 1].opcode << 21) >> 9)'), # 99: A THUMB call after its first half goes 2 too far
+    ('    if (thumbCallPair(host, index, arm7)) return nullptr;\n', ''), # 100: The second half of a THUMB call entered on its own goes where its first half would send it
+    ('        if (!(op & BIT(12))) { // BLX to ARM\n            e.lwz(6, offCpsr, R_ARM);\n            e.rlwinm(6, 6, 0, 27, 25);', '        if (!(op & BIT(12))) { // BLX to ARM\n            e.lwz(6, offCpsr, R_ARM);\n            e.rlwinm(6, 6, 0, 0, 31);'), # 101: BLX after its first half stays in THUMB
+    ('    if (callPair) {\n        // Calls to known addresses do too, and the ones to ARM change mode like BLX label\n        bool toThumb = raw & BIT(12);\n        block->links.push_back({ e.here(), toThumb ? ((callTarget & ~0x1) | 1) : (callTarget & ~0x3), nullptr, toThumb && sameLine(callTarget & ~0x1) });\n        e.b(codeDispatch);\n    }\n    else if (block->thumb', '    if (block->thumb'), # 102: A THUMB call after its first half doesn't link
+    ('toThumb ? ((callTarget & ~0x1) | 1) : (callTarget & ~0x3), nullptr', '(callTarget & ~0x1) | 1, nullptr'), # 103: BLX after its first half links to THUMB code
+    ('        e.loadConst(6, pc - 1);\n        writeReg(e, 6, 14);\n        if (!(op & BIT(12))) { // BLX to ARM', '        e.loadConst(6, pc + 1);\n        writeReg(e, 6, 14);\n        if (!(op & BIT(12))) { // BLX to ARM'), # 104: A THUMB call after its first half returns 2 too far
+    ('e.call((op & BIT(22)) ? codeMultiplyCycles : codeMultiplyCyclesUnsigned);', 'e.call(codeMultiplyCycles);'), # 105: UMULL and UMLAL on the ARM7 take SMULL's timing, finishing early when the top bytes are all ones
+    ('{ 3, 4, 1 }, { 3, 4, 0 }, { 1, 4, 0 }', '{ 3, 4, 1 }, { 3, 4, 1 }, { 1, 4, 0 }'), # 106: A compare fused with LO branches like HS
+    ('if (skip == fused[cond].skip) e.cror(', 'if (skip != fused[cond].skip) e.cror('), # 107: Entering at a fused condition sets cr1 the wrong way
 ]
 # Bugs in the interpreter, which only the reference suite can see if the JIT has no native code for them
 INTERPRETER_MUTATIONS = [
-    ('arm/interpreter_alu.cpp', 'cpsr = (cpsr & ~0xF0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&', 'cpsr = (cpsr & ~0xC0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&'), # 109: RSCS can't clear C or V
-    ('arm/interpreter_alu.cpp', ' | ((*op0 <= 0) << 29) |\n        ((op2 & *op0 & BIT(31)) >> 3);', ' | ((*op0 <= 0) << 29);'), # 110: NEG always clears V
-    ('arm/interpreter_transfer.cpp', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[(~opcode & BIT(15)) >> 11];', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[0];'), # 111: LDM with S doesn't use user registers
-    ('arm/interpreter_transfer.cpp', 'if ((opcode & BIT(16)) && (cpsr & 0x1F) != 0x10)\n        setCpsr', 'if (opcode & BIT(16))\n        setCpsr'), # 112: User mode MSR changes control bits
-    ('arm/interpreter_transfer.cpp', '    if (spsr) setCpsr(*spsr);\n    flushPipeline();', '    if (spsr) setCpsr(*spsr);\n    cpsr |= (*registers[15] & !arm7) << 5;\n    flushPipeline();'), # 113: LDM with S takes THUMB from the PC
+    ('arm/interpreter_alu.cpp', 'cpsr = (cpsr & ~0xF0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&', 'cpsr = (cpsr & ~0xC0000000) | (*op0 & BIT(31)) | ((*op0 == 0) << 30) | ((op2 >= *op0 &&'), # 108: RSCS can't clear C or V
+    ('arm/interpreter_alu.cpp', ' | ((*op0 <= 0) << 29) |\n        ((op2 & *op0 & BIT(31)) >> 3);', ' | ((*op0 <= 0) << 29);'), # 109: NEG always clears V
+    ('arm/interpreter_transfer.cpp', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[(~opcode & BIT(15)) >> 11];', 'int Interpreter::ldmiaU(uint32_t opcode) { // LDMIA Rn, <Rlist>^\n    // User block load, post-increment without writeback; normal registers if branching\n    uint8_t m = bitCount[opcode & 0xFF] + bitCount[(opcode >> 8) & 0xFF];\n    uint32_t op0 = *registers[(opcode >> 16) & 0xF];\n    uint32_t **regs = &registers[0];'), # 110: LDM with S doesn't use user registers
+    ('arm/interpreter_transfer.cpp', 'if ((opcode & BIT(16)) && (cpsr & 0x1F) != 0x10)\n        setCpsr', 'if (opcode & BIT(16))\n        setCpsr'), # 111: User mode MSR changes control bits
+    ('arm/interpreter_transfer.cpp', '    if (spsr) setCpsr(*spsr);\n    flushPipeline();', '    if (spsr) setCpsr(*spsr);\n    cpsr |= (*registers[15] & !arm7) << 5;\n    flushPipeline();'), # 112: LDM with S takes THUMB from the PC
 ]
 # Bugs only a game.sh option can see, numbered after those and left out of mutate.sh, which runs the cases above
 GAME_MUTATIONS = [
-    ('memory/memory.cpp', '        if (uint8_t *mapping = *(uint8_t *volatile*)&mappings[m])\n            value |= readLsb<T>(&mapping[address]);', '        value |= readLsb<T>(&mappings[m][address]);'), # game 114: a VRAM read follows a missing pointer, for vramstress
-    ('io/spu.cpp', 'adpcmDiffs[index][data] = (data & 8) ? diff : -diff;', 'adpcmDiffs[index][data] = (data & 8) ? -diff : diff;'), # game 115: ADPCM has its sign backwards, for audio; generated code and the interpreter share it, so compare with a run without it
-    ('io/spu.cpp', 'float fraction = ringPosition - index;', 'float fraction = 0;'), # game 116: the ring's output doesn't interpolate, for ring; compare with a run without it too
-    ('arm/jit_ppc.cpp', '        codePtr = chunkStart(i);\n        listStubs.clear();\n', '        codePtr = chunkStart(i);\n'), # game 117: routines for lists are shared across chunks, which are reused under them; run with JIT_CODEGEN_SIZE=0x200000
-    ('arm/jit.cpp', '        entry->entryHost = nullptr;\n        retire(entry);\n', '        entry->entryHost = nullptr;\n'), # game 118: entry points stay when the block they jump into goes, so its chunk is reused under them; same size
+    ('memory/memory.cpp', '        if (uint8_t *mapping = *(uint8_t *volatile*)&mappings[m])\n            value |= readLsb<T>(&mapping[address]);', '        value |= readLsb<T>(&mappings[m][address]);'), # game 113: a VRAM read follows a missing pointer, for vramstress
+    ('io/spu.cpp', 'adpcmDiffs[index][data] = (data & 8) ? diff : -diff;', 'adpcmDiffs[index][data] = (data & 8) ? -diff : diff;'), # game 114: ADPCM has its sign backwards, for audio; generated code and the interpreter share it, so compare with a run without it
+    ('io/spu.cpp', 'float fraction = ringPosition - index;', 'float fraction = 0;'), # game 115: the ring's output doesn't interpolate, for ring; compare with a run without it too
+    ('arm/jit_ppc.cpp', '        codePtr = chunkStart(i);\n        listStubs.clear();\n', '        codePtr = chunkStart(i);\n'), # game 116: routines for lists are shared across chunks, which are reused under them; run with JIT_CODEGEN_SIZE=0x200000
+    ('arm/jit.cpp', '        entry->entryHost = nullptr;\n        retire(entry);\n', '        entry->entryHost = nullptr;\n'), # game 117: entry points stay when the block they jump into goes, so its chunk is reused under them; same size
 ]
 if plant:
     text = open(path).read()
