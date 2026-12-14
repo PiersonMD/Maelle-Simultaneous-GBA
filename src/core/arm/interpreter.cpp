@@ -239,12 +239,18 @@ template <bool dsi> void Interpreter::runCoreNdsFast(Core &core) {
 
     while (core.running.exchange(true)) {
         // Run the ARM9 ahead and let the ARM7 catch up, until the next scheduled task
+        // A slice's limit is set when it starts and kept to its end, like compiled code does, so a slice cut short
+        // part way through (Core::shortenSlice) stays short whichever of them runs the rest of it
         EP_START(cpu);
+        bool newSlice = true;
         while (core.events[0].cycles > core.globalCycles) {
             if (core.globalCycles >= arm9.cycles) {
                 // Run compiled ARM9 code if possible, which lets the ARM7 catch up in between and leaves the state as
                 // it would be at the top of this loop, or fall back to the interpreter
-                core.sliceLimit = arm7.cycles + core.sliceSize();
+                if (newSlice) {
+                    core.sliceLimit = arm7.cycles + core.sliceSize();
+                    newSlice = false;
+                }
                 if (core.jit.enabled && core.jit.run(&core.sliceLimit)) continue;
                 if (arm9.pipelineStale) arm9.refillPipeline();
                 bool half = dsi || (arm9.fullSpeedItcm && itcm(*arm9.registers[15]));
@@ -260,6 +266,7 @@ template <bool dsi> void Interpreter::runCoreNdsFast(Core &core) {
             }
             EP_START(a7);
             runArm7Behind(core);
+            newSlice = true;
             EP_ADD(EP_BOTH_ARM7, a7);
         }
         EP_ADD(EP_BOTH, cpu);

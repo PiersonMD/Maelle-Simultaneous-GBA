@@ -843,9 +843,9 @@ int Jit::interleave(const uint32_t *limit) {
             core->globalCycles = next;
             return 0;
         }
-        if (!Interpreter::runArm7Behind(*core) || codeChanged) return 0;
+        if (!Interpreter::runArm7Behind(*core)) return 0;
         core->sliceLimit = core->interpreter[1].cycles + core->sliceSize();
-        return 1;
+        return !codeChanged;
     }
     if (limit == &core->singleLimit)
         return runTasks();
