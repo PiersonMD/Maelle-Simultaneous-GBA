@@ -500,8 +500,8 @@ void Rtc::writeGpDirection(uint16_t mask, uint16_t value) {
 }
 
 void Rtc::writeGpControl(uint16_t mask, uint16_t value) {
-    // Only allow enabling register reads if an RTC was detected
-    if (!gpRtc)
+    // Only allow enabling register reads if an RTC was detected, or a sensor the game reads through the pins
+    if (!gpRtc && !core->slot2.readsGpio())
         return;
 
     // Write to the GP_CONTROL register
@@ -521,6 +521,10 @@ uint8_t Rtc::readRtc() {
 }
 
 uint16_t Rtc::readGpData() {
+    // Without an RTC, read the cart's other pins, with the outputs as written
+    if (!gpRtc)
+        return core->slot2.readGpioOutputs(gpDirection) | core->slot2.readGpioPins(gpDirection);
+
     // Get the CS/SCK/SIO bits if readable and read from the GP_DATA register
     bool cs = (gpDirection & BIT(2)) ? 0 : csCur;
     bool sio = (gpDirection & BIT(1)) ? 0 : sioCur;

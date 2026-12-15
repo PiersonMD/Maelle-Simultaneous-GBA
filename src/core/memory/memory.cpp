@@ -1071,6 +1071,8 @@ template <typename T> T Memory::readFallback(bool arm7, uint32_t address) {
             return (T)0xFFFFFFFF;
 
         case 0xE000000: // SRAM
+            if (core->slot2.hasTilt() && (address & 0xFFF000) == 0x8000)
+                return core->slot2.tiltRead(address);
             return core->cartridgeGba.sramRead(address);
         }
     }
@@ -1324,6 +1326,8 @@ template <typename T> void Memory::writeFallback(bool arm7, uint32_t address, T 
             break;
 
         case 0xE000000: // SRAM
+            if (core->slot2.hasTilt() && (address & 0xFFF000) == 0x8000)
+                return core->slot2.tiltWrite(address, value);
             core->cartridgeGba.sramWrite(address, value);
             return;
         }

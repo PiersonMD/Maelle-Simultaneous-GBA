@@ -1,6 +1,6 @@
 // Checks the GBA slot in DS mode with both CPUs halted: what an empty slot reads, EXMEMCNT handing it between the CPUs,
-// each accessory through the real memory paths, and the GPIO pins of GBA carts with a solar sensor or a rumble motor,
-// in DS mode and in GBA mode. The expected values come from GBATEK, DeSmuME and melonDS, not a real DS
+// each accessory through the real memory paths, the GPIO pins of GBA carts with a solar sensor, a gyro or a rumble motor,
+// in DS mode and in GBA mode, and the tilt sensor in GBA mode. The expected values come from GBATEK, DeSmuME and melonDS, not a real DS
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -64,12 +64,34 @@ static int solar(int cpu, int level) {
     return count;
 }
 
+// Read the gyro the way GBATEK's example does: a start pulse with the clock high, then 16 bits, each read before
+// taking the clock low, keeping the rumble pin as it reads; the first 4 bits are zeros
+static int gyroRead(int cpu) {
+    wh(cpu, 0x80000C8, 1); wh(cpu, 0x80000C6, 0xB);
+    uint16_t pins = rh(cpu, 0x80000C4);
+    wh(cpu, 0x80000C4, pins | 3); pins &= ~1; wh(cpu, 0x80000C4, pins | 2); pins &= ~3;
+    int value = 0;
+    for (int i = 0; i < 16; i++) {
+        uint16_t data = rh(cpu, 0x80000C4);
+        wh(cpu, 0x80000C4, pins);
+        value = (value << 1) | ((data >> 2) & 1);
+        wh(cpu, 0x80000C4, pins | 2);
+    }
+    return value;
+}
+
+// Read the tilt sensor the way GBATEK's example does, after starting a sample, with the ready bit as the 13th
+static std::pair<int, int> tiltRead(uint8_t start1 = 0x55, uint8_t start2 = 0xAA) {
+    wb(1, 0xE008000, start1); wb(1, 0xE008100, start2);
+    return { (rb(1, 0xE008300) & 0x8F) << 8 | rb(1, 0xE008200), rb(1, 0xE008500) << 8 | rb(1, 0xE008400) };
+}
+
 // Make a small GBA ROM with a game code, a recognizable pattern, and the RTC string carts with one have
-static std::string gbaRom(const char *code) {
+static std::string gbaRom(const char *code, bool rtc = true) {
     std::vector<uint8_t> rom(0x1000);
     for (size_t i = 0x100; i < rom.size(); i++) rom[i] = i * 7;
     memcpy(&rom[0xA0], "TEST", 4); memcpy(&rom[0xAC], code, 4); rom[0xB2] = 0x96;
-    memcpy(&rom[0x800], "SIIRTC_V001", 11);
+    if (rtc) memcpy(&rom[0x800], "SIIRTC_V001", 11);
     for (int i = 0xC4; i < 0xCA; i++) rom[i] = 0;
     char cwd[1024];
     std::string path = std::string(getcwd(cwd, sizeof(cwd))) + "/slot2_" + code + ".gba";
@@ -241,6 +263,67 @@ int main(int argc, char **argv) {
     snprintf(tag, sizeof tag, "gba warioware");
     wh(1, 0x80000C6, 8); wh(1, 0x80000C4, 8); EQ(c->slot2.takeRumble(), true);
     wh(1, 0x80000C4, 0); EQ(c->slot2.takeRumble(), false);
+    // The game pulses the motor many times a frame; a pulse that's over by the next check still rumbles, once
+    wh(1, 0x80000C4, 8); wh(1, 0x80000C4, 0); wh(1, 0x80000C4, 8); wh(1, 0x80000C4, 0);
+    EQ(c->slot2.takeRumble(), true); EQ(c->slot2.takeRumble(), false);
+
+    // WarioWare: Twisted has no RTC, but its gyro makes the GPIO readable; it rests at 0x6C0 and turns clockwise higher
+    Slot2::setMotion(0, 0, 0);
+    boot("", gbaRom("RZWE", false), SLOT2_NONE);
+    snprintf(tag, sizeof tag, "gba gyro");
+    EQ(gyroRead(1), 0x6C0); EQ(gyroRead(1), 0x6C0);
+    Slot2::setMotion(1000, 0, 0); EQ(gyroRead(1), 0x6C0 + 330);
+    Slot2::setMotion(-500, 0, 0); EQ(gyroRead(1), 0x6C0 - 165);
+    Slot2::setMotion(100000, 0, 0); EQ(gyroRead(1), 0xFFF);
+    Slot2::setMotion(-100000, 0, 0); EQ(gyroRead(1), 0);
+    Slot2::setMotion(0, 0, 0);
+    EQ(rh(1, 0x80000C8), 1); EQ(rh(1, 0x80000C6), 0xB);
+    EQ(rh(1, 0x8000100), 0x0700); // The rest of the page still reads the ROM
+    // The outputs read back as written, so the motor keeps running through a read
+    wh(1, 0x80000C4, 8); EQ(c->slot2.takeRumble(), true);
+    EQ(rh(1, 0x80000C4) & 0xB, 8); EQ(gyroRead(1), 0x6C0); EQ(c->slot2.takeRumble(), true);
+    wh(1, 0x80000C4, 0); EQ(c->slot2.takeRumble(), false);
+    // Not reading the gyro: a start pulse alone puts out the first bit, a zero, and nothing changes without a clock
+    Slot2::setMotion(-100000, 0, 0); wh(1, 0x80000C4, 3); wh(1, 0x80000C4, 2);
+    EQ(rh(1, 0x80000C4) & 4, 0); EQ(rh(1, 0x80000C4) & 4, 0);
+    Slot2::setMotion(0, 0, 0);
+
+    // In DS mode the gyro reads the same through the slot's own GPIO registers
+    boot(nds, gbaRom("RZWE", false), SLOT2_NONE);
+    for (int cpu = 0; cpu < 2; cpu++) {
+        snprintf(tag, sizeof tag, "gyro arm%d", cpu ? 7 : 9);
+        slot(cpu, 2);
+        Slot2::setMotion(0, 0, 0); EQ(gyroRead(cpu), 0x6C0);
+        Slot2::setMotion(1000, 0, 0); EQ(gyroRead(cpu), 0x6C0 + 330);
+        Slot2::setMotion(0, 0, 0);
+        wh(cpu, 0x80000C8, 0);
+    }
+
+    // A GBA cart with neither an RTC nor a sensor to read keeps its GPIO unreadable
+    boot("", gbaRom("AGBE", false), SLOT2_NONE);
+    snprintf(tag, sizeof tag, "gba plain");
+    wh(1, 0x80000C8, 1); EQ(rh(1, 0x80000C8), 0); EQ(rh(1, 0x80000C4), 0);
+
+    // Yoshi Topsy-Turvy's tilt sensor rests at 0x392 and 0x3A0 with the ready bit set, and takes a sample on 0x55, 0xAA
+    boot("", gbaRom("KYGE", false), SLOT2_NONE);
+    snprintf(tag, sizeof tag, "gba tilt");
+    EQ(tiltRead().first, 0x8392); EQ(tiltRead().second, 0x3A0);
+    Slot2::setMotion(0, 1000, -500);
+    EQ(tiltRead(0x55, 0xAB).first, 0x8392); // A wrong start byte takes no sample
+    EQ(tiltRead(0x54, 0xAA).first, 0x8392);
+    auto [x, y] = tiltRead();
+    EQ(x, 0x8392 + 79); EQ(y, 0x3A0 - 39);
+    Slot2::setMotion(0, -100000, 100000);
+    std::tie(x, y) = tiltRead(); EQ(x, 0x8000); EQ(y, 0xFFF);
+    Slot2::setMotion(0, 0, 0);
+    EQ(rb(1, 0xE008600), 0xFF); EQ(rb(1, 0xE008FFF), 0xFF);
+    boot("", gbaRom("KHPJ", false), SLOT2_NONE);
+    snprintf(tag, sizeof tag, "gba koro koro");
+    EQ(tiltRead().first, 0x8392);
+    // Other carts don't have it
+    boot("", gbaRom("AGBE", false), SLOT2_NONE);
+    snprintf(tag, sizeof tag, "gba no tilt");
+    EQ(c->slot2.hasTilt(), false);
 
     printf("%d of %d checks passed\n", checks - fails, checks);
     return fails != 0;

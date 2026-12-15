@@ -1295,8 +1295,12 @@ void ConsoleUI::updateSlot2(uint32_t &pressed, uint32_t &held) {
     if (hotkeyPressed(INPUT_SUN_UP, pressed, held)) Settings::sunlight = std::min(10, Settings::sunlight + 1);
     if (hotkeyPressed(INPUT_SUN_DOWN, pressed, held)) Settings::sunlight = std::max(0, Settings::sunlight - 1);
 
-    // Rumble while the Rumble Pak or a GBA cart's motor does
-    setRumble(core->slot2.takeRumble());
+    // Rumble while the Rumble Pak or a GBA cart's motor does, and for 5 frames after, like a motor running down
+    // WarioWare: Twisted buzzes its motor a frame at a time, too short for the GamePad's to spin up before it's stopped
+    static int rumbleFrames = 0;
+    if (core->slot2.takeRumble()) rumbleFrames = 6;
+    else if (rumbleFrames > 0) rumbleFrames--;
+    setRumble(rumbleFrames > 0);
 
     // Send the accessory's buttons, which are taken from the game while it's in, or turn the paddle with the right stick
     uint32_t taken = 0;

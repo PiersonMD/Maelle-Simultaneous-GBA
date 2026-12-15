@@ -54,6 +54,11 @@ public:
     void turnPaddle(int amount) { paddleTurn.store(paddleTurn.load() + amount); }
     bool takeRumble();
 
+    // Motion for GBA carts with a gyro or tilt sensor, in thousandths: the turn clockwise as the player sees the screen
+    // in turns per second, and the push the controller feels along the screen's right and down axes in g (+1 on the
+    // axis pointing up when at rest)
+    static void setMotion(int turn, int right, int down) { motionTurn.store(turn); motionRight.store(right); motionDown.store(down); }
+
     // The GBA slot's memory as the CPU with access to it sees it; the maps point straight at ROM and expansion RAM
     uint8_t *getRom(uint32_t address);
     uint8_t *getRam(uint32_t address);
@@ -62,16 +67,26 @@ public:
     template <typename T> T sramRead(bool arm7, uint32_t address);
     template <typename T> void sramWrite(bool arm7, uint32_t address, T value);
 
-    // The GPIO pins of GBA carts with a solar sensor or a rumble motor, also used in GBA mode
+    // The GPIO pins of GBA carts with a solar sensor, a gyro or a rumble motor, also used in GBA mode
     bool hasSolar() { return solar; }
+    bool hasGpio() { return solar || gyro || gbaRumble; }
+    bool readsGpio() { return solar || gyro; } // Whether the game reads a sensor through the pins
+    uint8_t readGpioOutputs(uint8_t direction) { return gpioOutputs & direction; }
     void writeGpioPins(uint8_t pins, uint8_t direction);
     uint8_t readGpioPins(uint8_t direction);
+
+    // The tilt sensor of Yoshi Topsy-Turvy and Koro Koro Puzzle, in the SRAM area at 0xE008000 in GBA mode
+    bool hasTilt() { return tilt; }
+    uint8_t tiltRead(uint32_t address);
+    void tiltWrite(uint32_t address, uint8_t value);
 
 private:
     Core *core;
     int device = SLOT2_NONE;
     bool solar = false; // A Boktai cart is in the slot, real or made up
     bool gbaRumble = false; // A GBA cart with a rumble motor on GPIO pin 3 is in the slot
+    bool gyro = false; // WarioWare: Twisted, with its gyro on GPIO pins 0 to 2
+    bool tilt = false; // A GBA cart with a tilt sensor is in the slot
 
     // A made-up Boktai ROM header, for the solar sensor without a Boktai ROM; it's zero up to the GPIO registers
     uint8_t fakeRom[0x100] = {};
@@ -83,10 +98,23 @@ private:
     uint8_t solarCounter = 0, solarSample = 0xFF;
     bool solarEdge = false;
 
+    // The output pins as last written, which read back as written
+    uint8_t gpioOutputs = 0;
+
+    // The gyro's sample, shifted out a bit at a time on the falling edges of pin 1, and the bit on pin 2
+    uint16_t gyroSample = 0;
+    bool gyroEdge = false, gyroBit = false;
+
+    // The tilt sensor's last sample, and whether the first byte of the start sequence was written
+    uint16_t tiltX = 0x392, tiltY = 0x3A0;
+    bool tiltStarted = false;
+
+    static Atomic32<int> motionTurn, motionRight, motionDown;
+
     // The Rumble Pak flips its actuator on each change, and GBA carts drive a motor while their pin is high
     uint16_t rumbleState = 0;
     Atomic32<uint32_t> rumbleFlips;
-    Atomic32<bool> motorOn;
+    Atomic32<bool> motorOn, motorPulsed;
 
     // The Memory Expansion Pak's 8MB of RAM, at 0x9000000 while unlocked
     uint8_t *ram = nullptr;

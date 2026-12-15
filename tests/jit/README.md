@@ -72,6 +72,9 @@ way is compared with the first. Options are:
 - `fast` for fast timing, `dsi` for DSi mode, and `firmware` to start a ROM from the firmware's menu instead of directly
 - `press=N`, `start=N` and `touch=N` to press A, press START or touch the middle of the bottom screen every N frames
 - `keys=frame:key,...` to press keys at given frames, numbered like KEYINPUT's bits, then 10 and 11 for X and Y
+- `motion=frame:turn:right:down,...` to move the GamePad from given frames on, for GBA carts with a gyro or tilt sensor, in
+  thousandths of a clockwise turn per second and of a g along the screen's right and down axes
+- `rumble` to print the stretches of frames the GBA slot rumbled in (Rumble Pak or a GBA cart's motor)
 - `taps=frame:x:y,...` to touch the bottom screen at given frames and positions, for 8 frames each
 - `audio` to mix the sound as well, which is left out otherwise for speed, and add a running hash of it to every frame's
   line, so comparing runs shows the first frame it differs on, with how many samples have been made by then, which shows
@@ -243,8 +246,9 @@ real DSi behaves.
 
 `slot2.sh <DS ROM> <system files folder>` checks the GBA slot in DS mode, on the Mac with the interpreter, and prints how many
 checks passed: what an empty slot reads at each ROM access time, `EXMEMCNT` giving the slot to one CPU, each accessory (Rumble
-Pak, Memory Expansion Pak, Guitar Grip, Easy Piano, paddle, solar sensor), and the GPIO pins of Boktai and WarioWare: Twisted
-carts in DS and GBA mode, with small GBA ROMs it makes. The DS ROM only gives the solar sensor's header its logo, and GBA mode
+Pak, Memory Expansion Pak, Guitar Grip, Easy Piano, paddle, solar sensor), the GPIO pins of Boktai and WarioWare: Twisted
+carts in DS and GBA mode (WarioWare's gyro read the way GBATEK's example does), and Yoshi Topsy-Turvy's tilt sensor in GBA mode,
+with small GBA ROMs it makes. The DS ROM only gives the solar sensor's header its logo, and GBA mode
 needs `gba_bios.bin` in the folder. The expected values come from GBATEK, DeSmuME and melonDS, not a real DS.
 
 ## Display FIFO

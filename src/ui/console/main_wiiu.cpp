@@ -1377,6 +1377,13 @@ void scanInput() {
 
     // Let the DSi see headphones plugged into the GamePad, and its camera when one of the DSi's is on
     if (vpadError == VPAD_READ_SUCCESS) DsiGpio::headphonesIn.store(vpad.usingHeadphones);
+
+    // Give GBA carts with a gyro or tilt sensor the GamePad's motion, held like a GBA facing the player: the gyro turns
+    // it like a steering wheel and the tilt sensor feels it along the screen's axes
+    // Assumed: VPAD's z axis points out of the screen (so +z turns anticlockwise), y up, x right, and the accelerometer
+    // reads +1 g on the axis pointing up at rest
+    if (vpadError == VPAD_READ_SUCCESS)
+        Slot2::setMotion(int(-vpad.gyro.z * 1000), int(vpad.accelerometer.acc.x * 1000), int(-vpad.accelerometer.acc.y * 1000));
     updateCamera();
     if (gamepad == ScreenLayout::splitDisplays) {
         gamepadFrames = 0;

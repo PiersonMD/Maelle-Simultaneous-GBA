@@ -22,6 +22,20 @@
 // How far the solar sensor's light level moves its sample, for sunlight levels 0 to 10 (from melonDS)
 static const uint8_t solarLux[] = { 0, 5, 11, 18, 27, 42, 62, 84, 109, 139, 183 };
 
+// How far motion moves the gyro and tilt samples from rest (GBATEK's examples: gyro 0x6C0 with clockwise higher, tilt
+// 0x392 and 0x3A0), with mGBA's scales as games see them: 78.5 per g for the tilt sensor, and for the gyro about 52 per
+// radian per second, since games read mGBA's 105 a bit late, halved; that puts GBATEK's slow, normal fast and shock-speed
+// turns at about 30, 135 and 960 degrees per second
+static const int gyroPerTurn = 330; // Per turn per second
+static const int tiltPerG = 79;
+
+Atomic32<int> Slot2::motionTurn, Slot2::motionRight, Slot2::motionDown;
+
+static uint16_t motionSample(int rest, int thousandths, int scale) {
+    // Move a 12-bit sample from rest, keeping it in range
+    return std::min(0xFFF, std::max(0, rest + thousandths * scale / 1000));
+}
+
 void Slot2::saveState(FILE *file) {
     // Write state data to the file
     fwrite(&device, sizeof(device), 1, file);
@@ -34,10 +48,17 @@ void Slot2::saveState(FILE *file) {
     fwrite(&rumbleState, sizeof(rumbleState), 1, file);
     fwrite(&ramUnlocked, sizeof(ramUnlocked), 1, file);
     fwrite(&paddle, sizeof(paddle), 1, file);
+    fwrite(&gpioOutputs, sizeof(gpioOutputs), 1, file);
+    fwrite(&gyroSample, sizeof(gyroSample), 1, file);
+    fwrite(&gyroEdge, sizeof(gyroEdge), 1, file);
+    fwrite(&gyroBit, sizeof(gyroBit), 1, file);
+    fwrite(&tiltX, sizeof(tiltX), 1, file);
+    fwrite(&tiltY, sizeof(tiltY), 1, file);
+    fwrite(&tiltStarted, sizeof(tiltStarted), 1, file);
     if (ram) fwrite(ram, 1, 0x800000, file);
 }
 
-void Slot2::loadState(FILE *file, uint32_t) {
+void Slot2::loadState(FILE *file, uint32_t version) {
     // Read state data from the file, skipping the expansion RAM if the state was made with another accessory
     int saved = SLOT2_NONE;
     fread(&saved, sizeof(saved), 1, file);
@@ -50,6 +71,23 @@ void Slot2::loadState(FILE *file, uint32_t) {
     fread(&rumbleState, sizeof(rumbleState), 1, file);
     fread(&ramUnlocked, sizeof(ramUnlocked), 1, file);
     fread(&paddle, sizeof(paddle), 1, file);
+    if (version >= 26) {
+        fread(&gpioOutputs, sizeof(gpioOutputs), 1, file);
+        fread(&gyroSample, sizeof(gyroSample), 1, file);
+        fread(&gyroEdge, sizeof(gyroEdge), 1, file);
+        fread(&gyroBit, sizeof(gyroBit), 1, file);
+        fread(&tiltX, sizeof(tiltX), 1, file);
+        fread(&tiltY, sizeof(tiltY), 1, file);
+        fread(&tiltStarted, sizeof(tiltStarted), 1, file);
+    }
+    else {
+        gpioOutputs = 0;
+        gyroSample = 0;
+        gyroEdge = gyroBit = false;
+        tiltX = 0x392;
+        tiltY = 0x3A0;
+        tiltStarted = false;
+    }
     if (ram && saved == device) fread(ram, 1, 0x800000, file);
 
     // Map the expansion RAM as it was
@@ -62,16 +100,22 @@ void Slot2::init() {
     if (core->dsiMode && !core->gbaMode) return;
 
     if (core->cartridgeGba.getRomSize() > 0) {
-        // A GBA ROM fills the slot; check its game code for a solar sensor or a rumble motor on the GPIO pins
+        // A GBA ROM fills the slot; check its game code for a solar sensor, a gyro or a rumble motor on the GPIO pins,
+        // or a tilt sensor in the SRAM area (the carts mGBA lists)
         // Boktai 1, 2 and 3 (and a sample of 1) have the solar sensor; WarioWare: Twisted and Drill Dozer have rumble
         // MiGoomba (GMBC) as Maelle builds it in drives pin 3 the same way for GB rumble carts
+        // WarioWare: Twisted has the gyro; Yoshi Topsy-Turvy and Koro Koro Puzzle have the tilt sensor
         uint8_t *code = core->cartridgeGba.getRom(0x80000AC);
         static const char *solarCodes[] = { "U3I", "U32", "U33", "A3I" };
         static const char *rumbleCodes[] = { "RZW", "V49", "GMB" };
+        static const char *tiltCodes[] = { "KYG", "KHP" };
         for (const char *prefix : solarCodes)
             if (code && !memcmp(code, prefix, 3)) solar = true;
         for (const char *prefix : rumbleCodes)
             if (code && !memcmp(code, prefix, 3)) gbaRumble = true;
+        for (const char *prefix : tiltCodes)
+            if (code && !memcmp(code, prefix, 3)) tilt = true;
+        gyro = code && !memcmp(code, "RZW", 3);
     }
     else if (!core->gbaMode) {
         // Put the chosen accessory in the empty slot
@@ -106,8 +150,10 @@ void Slot2::init() {
 }
 
 bool Slot2::takeRumble() {
-    // Report if anything rumbled since the last call: the Rumble Pak if it flipped, a GBA cart if its motor is on
-    return rumbleFlips.exchange(0) || motorOn.load();
+    // Report if anything rumbled since the last call: the Rumble Pak if it flipped, a GBA cart if its motor is on or was
+    // turned on; WarioWare: Twisted pulses it many times a frame, so a check could miss a short buzz otherwise
+    bool pulsed = motorPulsed.exchange(false);
+    return rumbleFlips.exchange(0) || pulsed || motorOn.load();
 }
 
 bool Slot2::owns(bool arm7) {
@@ -128,7 +174,7 @@ uint16_t Slot2::openBus(bool arm7, uint32_t address) {
 
 uint8_t *Slot2::getRom(uint32_t address) {
     // Get the ROM to map for a page, leaving the GPIO registers' page to the slow path
-    if ((solar || gbaRumble) && address < 0x8001000) return nullptr;
+    if (hasGpio() && address < 0x8001000) return nullptr;
     return core->cartridgeGba.getRom(address);
 }
 
@@ -141,7 +187,7 @@ uint8_t *Slot2::getRam(uint32_t address) {
 uint16_t Slot2::read16(bool arm7, uint32_t address) {
     // Read the GPIO registers if the game made them readable
     uint32_t offset = address & 0x1FFFFFF;
-    if ((solar || gbaRumble) && (gpioControl & BIT(0)) && offset >= 0xC4 && offset < 0xCA) {
+    if (hasGpio() && (gpioControl & BIT(0)) && offset >= 0xC4 && offset < 0xCA) {
         switch (offset) {
             case 0xC4: return (gpioData & gpioDirection) | readGpioPins(gpioDirection);
             case 0xC6: return gpioDirection;
@@ -199,7 +245,7 @@ uint16_t Slot2::read16(bool arm7, uint32_t address) {
 void Slot2::write16(uint32_t address, uint16_t value) {
     // Write the GPIO registers, which drive the pins set as outputs
     uint32_t offset = address & 0x1FFFFFF;
-    if ((solar || gbaRumble) && offset >= 0xC4 && offset < 0xCA) {
+    if (hasGpio() && offset >= 0xC4 && offset < 0xCA) {
         switch (offset) {
         case 0xC4:
             gpioData = value & 0xF;
@@ -321,9 +367,31 @@ template <typename T> void Slot2::sramWrite(bool arm7, uint32_t address, T value
 }
 
 void Slot2::writeGpioPins(uint8_t pins, uint8_t direction) {
+    // Keep the output pins, which read back as written
+    gpioOutputs = pins & direction;
+
     // Drive the motor of GBA carts with rumble from pin 3, while it's an output
-    if (gbaRumble && (direction & BIT(3)))
+    if (gbaRumble && (direction & BIT(3))) {
         motorOn.store(pins & BIT(3));
+        if (pins & BIT(3)) motorPulsed.store(true);
+    }
+
+    // Drive the gyro: pin 0 takes a new sample and puts its first bit on pin 2, and each falling edge of pin 1 puts the
+    // next one there, highest first, which with 12-bit samples makes 4 zeros before the data, as GBATEK has it
+    // GBATEK's example reads each bit before taking the clock low, so the first bit is there before any edge; mGBA puts
+    // it there on the first falling edge, which has games read every sample a bit late, halved
+    if (gyro) {
+        if (pins & BIT(0)) {
+            gyroSample = motionSample(0x6C0, motionTurn.load(), gyroPerTurn);
+            gyroBit = gyroSample >> 15;
+            gyroSample <<= 1;
+        }
+        else if (gyroEdge && !(pins & BIT(1))) {
+            gyroBit = gyroSample >> 15;
+            gyroSample <<= 1;
+        }
+        gyroEdge = pins & BIT(1);
+    }
 
     // Drive the solar sensor's counter, unless pin 2 selects the RTC (from melonDS)
     // Pin 1 resets the counter and takes a new light sample; pin 0 counts up on its rising edges
@@ -338,8 +406,38 @@ void Slot2::writeGpioPins(uint8_t pins, uint8_t direction) {
 }
 
 uint8_t Slot2::readGpioPins(uint8_t direction) {
-    // The solar sensor raises pin 3 once the counter reaches the light sample
-    return (solar && !(direction & BIT(3)) && solarCounter >= solarSample) ? BIT(3) : 0;
+    // The solar sensor raises pin 3 once the counter reaches the light sample, and the gyro puts its bits on pin 2
+    uint8_t pins = 0;
+    if (solar && !(direction & BIT(3)) && solarCounter >= solarSample) pins |= BIT(3);
+    if (gyro && !(direction & BIT(2)) && gyroBit) pins |= BIT(2);
+    return pins;
+}
+
+uint8_t Slot2::tiltRead(uint32_t address) {
+    // Read the last sample, 12 bits for each axis, with the ready bit set since a sample is taken at once (GBATEK)
+    switch (address & 0xFFFFFF) {
+        case 0x8200: return tiltX;
+        case 0x8300: return ((tiltX >> 8) & 0xF) | BIT(7);
+        case 0x8400: return tiltY;
+        case 0x8500: return (tiltY >> 8) & 0xF;
+        default: return 0xFF;
+    }
+}
+
+void Slot2::tiltWrite(uint32_t address, uint8_t value) {
+    // Take a new sample when the game writes 0x55 to 0xE008000 and then 0xAA to 0xE008100 (GBATEK, mGBA)
+    switch (address & 0xFFFFFF) {
+    case 0x8000:
+        tiltStarted = (value == 0x55);
+        break;
+    case 0x8100:
+        if (value == 0xAA && tiltStarted) {
+            tiltX = motionSample(0x392, motionRight.load(), tiltPerG);
+            tiltY = motionSample(0x3A0, motionDown.load(), tiltPerG);
+        }
+        tiltStarted = false;
+        break;
+    }
 }
 
 // Instantiate the access functions for each size

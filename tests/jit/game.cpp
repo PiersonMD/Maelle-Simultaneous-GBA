@@ -730,6 +730,9 @@ int main(int argc, char **argv) {
     struct Dump { uint32_t address, size; std::string path; bool arm7 = true; };
     std::vector<Dump> dumps;
     std::vector<std::pair<int, int>> inputs; // Frame and key to press then, for 2 frames
+    std::vector<std::array<int, 4>> motions; // Frame, then the GamePad's turn, right and down push from then on
+    bool rumbleLog = false; // Print the frames the GBA slot rumbled in
+    int rumbleFrom = -1;
     std::vector<std::array<int, 3>> taps; // Frame and bottom screen position to touch then, for 8 frames
     std::vector<std::array<int, 6>> drags; // Frame, start and end positions, and frames to move the stylus over
     for (int i = 5; i < argc; i++) {
@@ -804,6 +807,18 @@ int main(int argc, char **argv) {
                 size_t end = arg.find(',', at);
                 std::string pair = arg.substr(at, end == std::string::npos ? std::string::npos : end - at);
                 inputs.push_back({ atoi(pair.c_str()), atoi(pair.c_str() + pair.find(':') + 1) });
+                at = (end == std::string::npos) ? arg.size() : end + 1;
+            }
+        }
+        else if (arg == "rumble") rumbleLog = true;
+        else if (arg.rfind("motion=", 0) == 0) {
+            // Comma-separated frame:turn:right:down, in thousandths, as Slot2::setMotion takes them, from that frame on
+            for (size_t at = 7; at < arg.size();) {
+                size_t end = arg.find(',', at);
+                std::string m = arg.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                std::array<int, 4> v = {};
+                for (size_t k = 0, p = 0; k < 4; k++, p = m.find(':', p) + 1) v[k] = atoi(m.c_str() + p);
+                motions.push_back(v);
                 at = (end == std::string::npos) ? arg.size() : end + 1;
             }
         }
@@ -1027,6 +1042,14 @@ int main(int argc, char **argv) {
         if (press && i % press == 2) core->input.releaseKey(0);
         if (startKey && i % startKey == startKey - 1) core->input.pressKey(3);
         if (startKey && i % startKey == 1) core->input.releaseKey(3);
+        for (auto &m: motions)
+            if (i == m[0]) Slot2::setMotion(m[1], m[2], m[3]);
+        if (rumbleLog) {
+            // Print each stretch of frames the slot rumbled in, checked at the start of each frame like the frontend
+            bool on = core->slot2.takeRumble();
+            if (on && rumbleFrom < 0) rumbleFrom = i;
+            if (!on && rumbleFrom >= 0) { printf("Rumble in frames %d-%d\n", rumbleFrom, i - 1); rumbleFrom = -1; }
+        }
         for (auto &input: inputs) {
             if (i == input.first) core->input.pressKey(input.second);
             if (i == input.first + 2) core->input.releaseKey(input.second);
