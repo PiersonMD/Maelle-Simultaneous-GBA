@@ -22,8 +22,9 @@ from=${from:-1}; to=${to:-$frames}
 rev=7a2b31790f2d42010a21953e2d8762e9dbbf8f14
 base=${MELONDS_TEST_BUILD:-${TMPDIR:-/tmp}/maelle-melonds}
 src=$base-${rev:0:7}
-# A header too, since macOS deletes files in $TMPDIR that haven't been used for a few days
-if [ ! -f "$src/build/src/libcore.a" ] || [ ! -f "$src/src/NDS.h" ]; then
+# Built again if a header the driver needs is gone, since macOS deletes files in $TMPDIR that haven't been used for a
+# few days, which can leave some headers and not others
+build() {
     echo "Building melonDS's core, once"
     rm -rf "$src.new"; mkdir -p "$src.new"
     curl -sfL "https://github.com/melonDS-emu/melonDS/archive/$rev.tar.gz" | tar -xz -C "$src.new" --strip-components 1
@@ -32,9 +33,13 @@ if [ ! -f "$src/build/src/libcore.a" ] || [ ! -f "$src/src/NDS.h" ]; then
         ninja -C "$src.new/build" core >> "$src.new/build.log" 2>&1 ||
         { echo "couldn't build melonDS, see $src.new/build.log"; exit 1; }
     rm -rf "$src"; mv "$src.new" "$src"
-fi
-clang++ -std=c++20 -O2 -w -I"$src/src" -I"$src/build/src" -I"$src/src/teakra/include" "$here/driver.cpp" \
-    "$src/build/src/libcore.a" "$src/build/src/teakra/src/libteakra.a" -o "$base-driver"
+}
+driver() {
+    clang++ -std=c++20 -O2 -w -I"$src/src" -I"$src/build/src" -I"$src/src/teakra/include" "$here/driver.cpp" \
+        "$src/build/src/libcore.a" "$src/build/src/teakra/src/libteakra.a" -o "$base-driver" 2> "$base-driver.log"
+}
+if [ ! -f "$src/build/src/libcore.a" ] || [ ! -f "$src/src/NDS.h" ]; then build; fi
+driver || { build; driver; } || { cat "$base-driver.log"; exit 1; }
 
 # Maelle loads the state and saves the machine for melonDS, then both play on with the same inputs
 out=$base-run
