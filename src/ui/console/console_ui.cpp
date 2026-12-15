@@ -129,6 +129,8 @@ int ConsoleUI::drawDisplays = 3;
 bool ConsoleUI::drawSharp;
 bool ConsoleUI::drawGrid;
 bool ConsoleUI::changed;
+bool ConsoleUI::blankScreens;
+ScreenLayout *ConsoleUI::gamepadLayout;
 
 std::thread *ConsoleUI::coreThread;
 WorkerThread *ConsoleUI::saveThread;
@@ -517,6 +519,30 @@ void ConsoleUI::initialize(int width, int height, std::string root, std::string 
         curPath = defaultFolder;
 }
 
+void ConsoleUI::updateLayout(ScreenLayout *gamepad) {
+    // Check if GBA mode changed
+    if (gbaMode != (core->gbaMode && ScreenLayout::gbaCrop)) {
+        gbaMode = !gbaMode;
+        changed = true;
+    }
+
+    // Update the screen layout if it changed
+    if (changed) {
+        // Leave room for the frames' hinges, which go on the side of a single screen away from the other one, like
+        // updateFrames places them
+        layout.frameHinge = (frameColor != 0);
+        layout.singleIsBottom = !gbaMode && ScreenLayout::bottomFavoured();
+        layout.update(uiWidth, uiHeight, gbaMode);
+        if (gamepad) {
+            gamepad->frameHinge = (frameColor != 0);
+            gamepad->singleIsBottom = gbaMode || !ScreenLayout::bottomFavoured();
+            gamepad->update(gamepad->winWidth, gamepad->winHeight, gbaMode);
+            updateFrames(gamepad);
+        }
+        changed = false;
+    }
+}
+
 void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout) {
     // Keep frame textures between iterations, and only recreate them when the frame changes
     void *gbaTexture = nullptr, *topTexture = nullptr, *botTexture = nullptr;
@@ -529,27 +555,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
     int stateHotkey = -1; // A hotkey that saves or loads a state, done once a frame with its notice is shown
 
     while (running) {
-        // Check if GBA mode changed
-        if (gbaMode != (core->gbaMode && ScreenLayout::gbaCrop)) {
-            gbaMode = !gbaMode;
-            changed = true;
-        }
-
-        // Update the screen layout if it changed
-        if (changed) {
-            // Leave room for the frames' hinges, which go on the side of a single screen away from the other one, like
-            // updateFrames places them
-            layout.frameHinge = (frameColor != 0);
-            layout.singleIsBottom = !gbaMode && ScreenLayout::bottomFavoured();
-            layout.update(uiWidth, uiHeight, gbaMode);
-            if (touchLayout) {
-                touchLayout->frameHinge = (frameColor != 0);
-                touchLayout->singleIsBottom = gbaMode || !ScreenLayout::bottomFavoured();
-                touchLayout->update(touchLayout->winWidth, touchLayout->winHeight, gbaMode);
-            }
-            if (touchLayout) updateFrames(touchLayout);
-            changed = false;
-        }
+        updateLayout(touchLayout);
 
         // Update the framebuffer and start rendering
         // On Wii U, frames always come at native size, and the GPU builds the DS screens from them, converting their
@@ -586,19 +592,28 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
 #endif
         bool newFrame = core->gpu.getFrame(out, gbaMode, hiRes3D ? &hiRes : nullptr, &screens3D, takePacked, &shift3D,
             &captured);
+
+        // Show a new game's screens black until its first frame, instead of the last game's screens; the black frame
+        // replaces the last one like a new frame would, without 3D or packed pixels
+        bool blank = blankScreens && !newFrame;
+        if (blankScreens && newFrame) blankScreens = false;
+        if (blank) {
+            std::fill(std::begin(framebuffer), std::end(framebuffer), 0xFF000000); // Opaque black, as the core makes it
+            out = framebuffer;
+        }
         HB_ADD_US(HB_UI_CONVERT_US, hbConvert);
 #ifdef FRAME_LOG
         FrameLog::uiFrame(newFrame ? core->gpu.lastFrameId : 0);
 #endif
-        if (newFrame) {
-            lastFrame = alternate ? screenFrame : nullptr;
+        if (newFrame || blank) {
+            lastFrame = (alternate && !blank) ? screenFrame : nullptr;
             screenFrame = out;
         }
         if (!alternate) {
             screenFrame = framebuffer;
             lastFrame = nullptr;
         }
-        bool update = newFrame || shift != texShift || gbaMode != texGba || (texPacked && !compose);
+        bool update = newFrame || blank || shift != texShift || gbaMode != texGba || (texPacked && !compose);
 #ifdef HEARTBEAT
         // Count frames the UI skipped over, and UI frames that had no new frame to show
         static uint32_t lastId = 0;
@@ -678,7 +693,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
         }
 #endif
         // Replace the high-res 3D frames with new ones, or drop them when they're not used
-        if (newFrame || !hiRes3D) {
+        if (newFrame || blank || !hiRes3D) {
             if (hiResTexture) destroyHiResTexture(hiResTexture);
             destroyHiResTexture(hiResCaptureTexture);
             destroyHiResTexture(captureSourceTexture);
@@ -735,7 +750,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
 
             // A packed frame is used in place, so its texture goes before it's freed, like the DS screens'
             uint32_t *lastPacked = gbaPackedData;
-            if (newFrame || !composeGba) gbaPackedData = newFrame ? packed : nullptr;
+            if (newFrame || blank || !composeGba) gbaPackedData = newFrame ? packed : nullptr;
             if (gbaTexPacked && (update || !gbaPackedData)) {
                 if (gbaTexture) destroyHiResTexture(gbaTexture);
                 gbaTexture = nullptr;
@@ -756,7 +771,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
             // A packed frame is used in place, so its textures go before it's freed, which the last frame's drawing
             // is done with; textures of packed frames are destroyed like high-res 3D ones
             uint32_t *lastPacked = packedData;
-            if (newFrame || !compose) packedData = newFrame ? packed : nullptr;
+            if (newFrame || blank || !compose) packedData = newFrame ? packed : nullptr;
             if (texPacked && (update || !packedData)) {
                 if (topTexture) destroyHiResTexture(topTexture);
                 if (botTexture) destroyHiResTexture(botTexture);
@@ -793,6 +808,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
                 hiResCaptureTexture, captureData.shift, captureSourceTexture);
         if (composeGba && (update || !composed[0] || composedHigh))
             composeGbaScreen(gbaTexture, gbaTexPacked);
+        if (blank) composedLast[0] = composedLast[1] = nullptr; // Ghosting doesn't blend in the last game's screens
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
         gpuLap(HB_UI_GPU_COMPOSE_US);
 #endif
@@ -1579,7 +1595,17 @@ static std::string gameSettingsCode(const std::string &ndsPath, const std::strin
     return system + "-" + code;
 }
 
-int ConsoleUI::setPath(std::string path) {
+int ConsoleUI::setPath(std::string path, bool remember) {
+    // Remember a ROM that boots as the last one, writing the settings before the game starts, so it isn't already
+    // playing while they're written to the SD card
+    auto start = [&] {
+        if (remember) {
+            lastRom = path;
+            Settings::save();
+        }
+        startCore();
+    };
+
     // Set the ROM path if the extension matches
     if (path.find(".nds", path.length() - 4) != std::string::npos) { // NDS ROM
         // If a GBA path is set, allow clearing it
@@ -1606,7 +1632,7 @@ int ConsoleUI::setPath(std::string path) {
 
         // Attempt to boot the core with the set ROMs
         if (createCore()) {
-            startCore();
+            start();
             return 2;
         }
 
@@ -1629,7 +1655,7 @@ int ConsoleUI::setPath(std::string path) {
 
         // Attempt to boot the core with the set ROMs
         if (createCore()) {
-            startCore();
+            start();
             return 2;
         }
 
@@ -2376,7 +2402,7 @@ bool ConsoleUI::fileBrowser() {
             index = 0;
 
             // Try to set a ROM path, with any launch option only applying to this attempt
-            int result = setPath(curPath);
+            int result = setPath(curPath, true);
             Cartridge::setLaunchSave("", -1);
             switch (result) {
             case 1: // ROM failed to load
@@ -2387,9 +2413,7 @@ bool ConsoleUI::fileBrowser() {
                 continue;
 
             case 2: // ROM loaded
-                // Remember the ROM, save the previous directory, and close the file browser
-                lastRom = curPath;
-                Settings::save();
+                // Close the file browser in the ROM's folder; setPath already saved the ROM as the last one
                 curPath = curPath.substr(0, curPath.rfind("/"));
                 return true;
             }
@@ -4064,6 +4088,7 @@ bool ConsoleUI::createCore() {
         else {
             core = new Core(ndsPath, gbaPath);
         }
+        blankScreens = true;
 
         // Let the user know if the ROM is read from the SD card instead of RAM, which can stutter
         if (Cartridge::ramFallback.load())
@@ -4123,6 +4148,10 @@ bool ConsoleUI::createCore() {
 void ConsoleUI::startCore() {
     // Tell the threads to run if stopped
     if (running) return;
+
+    // Lay the screens out and draw their frames before the game runs, since the frames are drawn on the CPU and take a
+    // while; otherwise the game would already be playing sound while the menu is still shown
+    updateLayout(gamepadLayout);
     running = true;
 
     // Generated code only runs on core 1, and running threads can't be moved between cores, so create

@@ -1816,6 +1816,7 @@ int runUi(int, void *) {
     WHBMountSdCard();
     gpLayout.gamepad = true;
     gpLayout.update(854, 480, false);
+    ConsoleUI::gamepadLayout = &gpLayout;
 
     // Get the current TV render dimensions
     switch (GX2GetSystemTVScanMode()) {

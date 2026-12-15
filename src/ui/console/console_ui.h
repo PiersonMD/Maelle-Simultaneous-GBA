@@ -109,6 +109,7 @@ public:
     static bool running;
     alignas(4096) static uint32_t framebuffer[256 * 192 * 8];
     static ScreenLayout layout;
+    static ScreenLayout *gamepadLayout; // The gamepad's layout, for laying it out before the game starts
     static bool gbaMode;
     static bool screenShift; // Whether the screen textures are upscaled
 
@@ -211,7 +212,7 @@ public:
 
     static void initialize(int width, int height, std::string root, std::string prefix);
     static void mainLoop(MenuTouch (*specialTouch)() = nullptr, ScreenLayout *touchLayout = nullptr);
-    static int setPath(std::string path);
+    static int setPath(std::string path, bool remember = false);
     static bool startRom(const std::string &path);
     static bool fileBrowser();
     static void startCore();
@@ -238,10 +239,12 @@ private:
     static std::string ndsPath, gbaPath;
     static std::string basePath, curPath, defaultFolder, lastRom;
     static bool changed;
+    static bool blankScreens; // Whether the screens are shown black until a new game's first frame
     static void *frameTextures[2]; // The screen frame for the TV and the gamepad
     static ScreenFrame::LightPatch lightPatches[2][ScreenFrame::LIGHT_COUNT]; // Each display frame's lights, lit and unlit
     static int lightsShown[2][3]; // The light lit in each of a frame's places for them, or -1 if it's unlit
     static void updateFrames(ScreenLayout *gamepad);
+    static void updateLayout(ScreenLayout *gamepad);
 
     // The right stick's pointer, in touch screen pixels, and when it hides
     static float pointerX, pointerY;
