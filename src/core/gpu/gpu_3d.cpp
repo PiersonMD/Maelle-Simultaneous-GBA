@@ -246,20 +246,35 @@ Vertex Gpu3D::intersection(Vertex *vtx1, Vertex *vtx2, int32_t val1, int32_t val
     int64_t d2 = val2 + vtx2->w;
     if (d2 == d1) return *vtx1;
 
-    // Interpolate the vertex coordinates
+    // Interpolate the vertex coordinates, rounded to the nearest unit: a real DSi does, and truncating instead can leave a
+    // clipped texture coordinate a unit short, so text scrolling in or out of the screen showed a texture row twice and
+    // moved unevenly (issue #61; tests/hardware/cliprows9.c matches a DSi on every step with this)
+    auto nearest = [](int64_t num, int64_t den) -> int64_t {
+        if (den < 0) { num = -num; den = -den; }
+        int64_t n2 = num * 2 + den, q = divide(n2, den * 2);
+        return (q * den * 2 > n2) ? q - 1 : q; // Floor of (num + den / 2) / den
+    };
     Vertex vertex;
-    vertex.x = divide((d2 * vtx1->x) - (d1 * vtx2->x), d2 - d1);
-    vertex.y = divide((d2 * vtx1->y) - (d1 * vtx2->y), d2 - d1);
-    vertex.z = divide((d2 * vtx1->z) - (d1 * vtx2->z), d2 - d1);
-    vertex.w = divide((d2 * vtx1->w) - (d1 * vtx2->w), d2 - d1);
-    vertex.s = divide((d2 * vtx1->s) - (d1 * vtx2->s), d2 - d1);
-    vertex.t = divide((d2 * vtx1->t) - (d1 * vtx2->t), d2 - d1);
+    vertex.x = nearest((d2 * vtx1->x) - (d1 * vtx2->x), d2 - d1);
+    vertex.y = nearest((d2 * vtx1->y) - (d1 * vtx2->y), d2 - d1);
+    vertex.z = nearest((d2 * vtx1->z) - (d1 * vtx2->z), d2 - d1);
+    vertex.w = nearest((d2 * vtx1->w) - (d1 * vtx2->w), d2 - d1);
+    vertex.s = nearest((d2 * vtx1->s) - (d1 * vtx2->s), d2 - d1);
+    vertex.t = nearest((d2 * vtx1->t) - (d1 * vtx2->t), d2 - d1);
 
-    // Interpolate the vertex color
-    uint8_t r = divide((d2 * ((vtx1->color >> 0) & 0x3F)) - (d1 * ((vtx2->color >> 0) & 0x3F)), d2 - d1);
-    uint8_t g = divide((d2 * ((vtx1->color >> 6) & 0x3F)) - (d1 * ((vtx2->color >> 6) & 0x3F)), d2 - d1);
-    uint8_t b = divide((d2 * ((vtx1->color >> 12) & 0x3F)) - (d1 * ((vtx2->color >> 12) & 0x3F)), d2 - d1);
-    vertex.color = (vtx1->color & 0xFC0000) | (b << 12) | (g << 6) | r;
+    // Interpolate the vertex color at 5 bits a channel, as a real DSi keeps it: red rounded down from a little above the
+    // exact value, green and blue rounded up, then widened back to 6 bits the way vertex colors are; channels that are
+    // equal at both ends stay as they are (tests/hardware/cliprows9.c, sweeps C to H, match a DSi on 1525 of 1542 steps)
+    auto channel = [&](int shift) -> uint32_t {
+        int64_t c1 = ((vtx1->color >> shift) & 0x3F) >> 1, c2 = ((vtx2->color >> shift) & 0x3F) >> 1;
+        if (c1 == c2) return (vtx1->color >> shift) & 0x3F;
+        // The exact value is num / den, which isn't negative, as the clip point lies between the two vertices
+        int64_t num = d2 * c1 - d1 * c2, den = d2 - d1;
+        if (den < 0) { num = -num; den = -den; }
+        int64_t c = (shift == 0) ? divide(num * 256 + den * 13, den * 256) : divide(num + den - 1, den);
+        return c ? c * 2 + 1 : 0;
+    };
+    vertex.color = (vtx1->color & 0xFC0000) | (channel(12) << 12) | (channel(6) << 6) | channel(0);
     return vertex;
 }
 

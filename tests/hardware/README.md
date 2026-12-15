@@ -300,3 +300,31 @@ the screen only shows every emulated frame then.
 color through a palette entry changed in each V-blank, so every frame differs from the last one without tearing. Try it
 with GBA Crop on and off, since the two draw through different paths.
 
+
+## The clipped rows test
+
+`build/maelle-cliprows.nds` is a ROM of its own, for a DS or a DSi in either mode. It settles which texture row a real DS
+puts on each screen row when a textured quad is clipped at the top or bottom of the screen, which decides whether text
+scrolling in or out of the screen moves evenly. The quad is Mario & Luigi: Bowser's Inside Story's credits line (issue #61):
+256x16 pixels with 16 texture rows, with the clip coordinates the game gives it, loaded unrounded through the position
+matrix. Each row of the texture has its own colour.
+
+It moves the quad up from below the screen to above it, a game step of one pixel at a time, captures the 3D output at each
+step and keeps which texture row lands on each screen row, in two columns. Sweep A uses the game's W of 0x400000 and sweep B
+W 0x8000, so a difference between the two would come from W rather than the clipping. Sweeps C to H do the same with an
+untextured quad 64 pixels tall, one color at the top and another at the bottom, and keep each row's color at both columns,
+which shows how the colors of clipped vertices are rounded: C red to green, D the same with the vertices sent in the
+opposite order, E green to red, F yellow to black, G blue to red and H black to white, which tell apart whether the vertex
+order, the position or the colors decide how a clipped color is rounded. Display capture keeps 5 of the 6 bits, so a
+difference shows on some steps rather than all. It takes about four minutes and saves `maelle-cliprows.bin` like the other
+ROMs.
+
+```
+tests/hardware/cliprows.py maelle-cliprows.bin [Maelle's] [--all]
+```
+
+Alone it lists the steps where the quad touches the top or bottom of the screen (`--all` lists every step), as the first
+screen row and then the texture row on each screen row, or red/green/blue for sweeps C to H. With a second file it lists only the
+steps where the two differ.
+Maelle's comes from a RAM dump, `tests/jit/game.sh tests/hardware/build/maelle-cliprows.nds <system files folder> 7200
+--modes interp ram=cliprows.bin`.

@@ -45,7 +45,7 @@
 ; R7: the texel bounds; R8: alpha, the ID and flags, and the edge coverage value at the quad's first and last X
 ; C0: the X and Y scale to clip space, how far vertices move right and down (half a pixel less the edge bias), and the
 ;     edge bias; C1: -1, the value marking no edge distance, 1/512 and 1/32; C2: 1 for W-buffering or 0, the smallest W,
-;     1/2^24 and 1/16; C3: 1/(8*63)
+;     1/2^24 and 1/16; C3: 1/1020, as colors come as twice their 9-bit value less 1
 ; Values are worked out like the DS does, at a point just past the pixel corner, the corner less the edge bias, as the
 ; fraction of the way from x1 to x4 (0 for a span of one pixel). Texture coordinates are brought just past where the
 ; DS's rounding down would put them, by 1/512 less 1/32 over the span's length.

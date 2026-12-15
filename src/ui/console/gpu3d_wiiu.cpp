@@ -117,11 +117,15 @@ struct alignas(32) RowRecord {
 static_assert(sizeof(RowRecord) == 128, "RowRecord must fill 4 cache blocks");
 
 
-// Color levels as the shaders take them, looked up since converting an integer to a float goes through memory
+// Color levels as the shaders take them, looked up since converting an integer to a float goes through memory. Colors
+// are interpolated at 9 bits, as the software renderer has them (a 6-bit level c is 8c + 7, or 0), and a 9-bit value v
+// goes in the 8-bit color buffer as (v - 0.5) / 510, which rounds to v / 2 less a fraction: gpu3d_pack.psh's dividing
+// by 4 and rounding down then gives v / 8 rounded down, as the DS does
+static inline float colorLevel9(float v) { return (v - 0.5f) * (1.0f / 510.0f); }
 struct ColorLevels {
     float levels[64];
     constexpr ColorLevels(): levels() {
-        for (int i = 0; i < 64; i++) levels[i] = float(i) * (1.0f / 63.0f);
+        for (int i = 1; i < 64; i++) levels[i] = float(i * 8 + 7 - 0.5f) * (1.0f / 510.0f);
     }
 };
 constexpr ColorLevels COLOR_LEVELS;
@@ -1194,7 +1198,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     uint32_t count = 0; // Vertices built
     uint32_t rowCount = 0; // Row records built
     float rowParams[] = { xScale, yScale, 0.5f - EDGE_BIAS, EDGE_BIAS, -1.0f, 1000.0f, 1.0f / 512, 1.0f / 32,
-        wBuffer ? 1.0f : 0.0f, minW, 1.0f / 0x1000000, 1.0f / 16, 1.0f / (8 * 63), 0, 0, 0 };
+        wBuffer ? 1.0f : 0.0f, minW, 1.0f / 0x1000000, 1.0f / 16, 1.0f / 1020, 0, 0, 0 };
 
     // How the polygons are drawn to the color, attributes and depth buffers for a pass, set up after clearing them
     GX2ChannelMask colorMask = GX2_CHANNEL_MASK_RGBA;
@@ -2001,7 +2005,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 // with 3D are mostly these, like the ~1,000 tiles of Bowser's Inside Story's scenes as Bowser
                 if (large && polygon->size == 4) {
                     Vertex &a = vertex(0), &b = vertex(1), &c = vertex(2), &d = vertex(3);
-                    auto level = [](uint32_t color, int shift) { return int((color >> shift) & 0x3F); };
+                    auto level = [](uint32_t color, int shift) {
+                        int c = (color >> shift) & 0x3F;
+                        return c ? c * 8 + 7 : 0; // As colors are interpolated, at 9 bits
+                    };
                     bool affine = a.w == b.w && a.w == c.w && a.w == d.w &&
                         a.x + c.x == b.x + d.x && a.y + c.y == b.y + d.y && a.s + c.s == b.s + d.s &&
                         a.t + c.t == b.t + d.t;
@@ -2334,6 +2341,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                             claimBlock(&out.place);
                             claimBlock(&out.misc);
                             memcpy(out.z, span.ze, sizeof(uint32_t) * 14); // ze, we, re, ge, be, se and te, in order
+                            // Colors as twice the 9-bit value less 1, which the shader's 1/1020 makes colorLevel9's
+                            for (int c = 0; c < 4; c++) out.rg[c] = out.rg[c] * 2 - 1;
+                            out.bs[0] = out.bs[0] * 2 - 1;
+                            out.bs[1] = out.bs[1] * 2 - 1;
                             out.tx[2] = x1;
                             out.tx[3] = x4;
                             out.place[0] = from;
@@ -2371,9 +2382,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                             upper.tex[1] = value(span.te, at) / 16 - margin;
                             upper.tex[2] = edge(at);
                             upper.tex[3] = upper.attrib[1] = 1000.0f;
-                            upper.color[0] = value(span.re, at) / (8 * 63.0f);
-                            upper.color[1] = value(span.ge, at) / (8 * 63.0f);
-                            upper.color[2] = value(span.be, at) / (8 * 63.0f);
+                            upper.color[0] = colorLevel9(value(span.re, at));
+                            upper.color[1] = colorLevel9(value(span.ge, at));
+                            upper.color[2] = colorLevel9(value(span.be, at));
                             copyVertex(lower, upper);
                             place(lower, x, float(line + 1), z, w);
                         }

@@ -101,3 +101,10 @@ echo "Built $out/maelle-ghost.nds"
 "$tools-objcopy" -O binary "$out/ghost_gba.elf" "$out/maelle-ghost.gba"
 "$dkp/tools/bin/gbafix" "$out/maelle-ghost.gba" -tMAELLE_GHOST > /dev/null
 echo "Built $out/maelle-ghost.gba"
+
+# The clipped rows test, a ROM of its own for a DS or a DSi in either mode, with the 3D timing test's ARM7
+"$tools-gcc" $common -march=armv5te -mtune=arm946e-s -DARM9 -specs="$dkp/calico/share/ds9.specs" \
+    "$here/screen.c" "$here/cliprows9.c" -lfat -lnds9 -lcalico_ds9 -o "$out/cliprows9.elf"
+"$dkp/tools/bin/ndstool" -c "$out/maelle-cliprows.nds" -7 "$out/rdlines7.elf" -9 "$out/cliprows9.elf" \
+    -b "$dkp/calico/share/nds-icon.bmp" "Maelle clip test;Clipped texture rows on a real DS;" > /dev/null
+echo "Built $out/maelle-cliprows.nds"

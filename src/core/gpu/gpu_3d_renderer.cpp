@@ -1053,6 +1053,14 @@ uint8_t *Gpu3DRenderer::getPalette(uint32_t address) {
     return slot ? &slot[address & 0x3FFF] : nullptr;
 }
 
+// Widen a 6-bit vertex color channel to the 9 bits colors are interpolated at: a real DSi fills the new bits with ones
+// for any channel but 0, so shades between vertices come out up to 7/8 of a step brighter than with zeros
+// (tests/hardware/cliprows9.c, sweeps C to H, match a DSi on all 127 unclipped steps of each with this, as in melonDS)
+FORCE_INLINE static uint32_t color9(uint32_t color) {
+    color &= 0x3F;
+    return color ? (color << 3) | 7 : 0;
+}
+
 // The interpolation functions are inlined, since getSpan alone calls them about 20 times for every row of a polygon
 FORCE_INLINE uint32_t Gpu3DRenderer::interpolateLinear(uint32_t v1, uint32_t v2, uint32_t x1, uint32_t x, uint32_t x2) {
     if (x <= x1) return v1;
@@ -1638,11 +1646,10 @@ void Gpu3DRenderer::getSpan(int line, int polygonIndex, Span &span) {
             // Linearly interpolate the W value of a polygon edge
             we[i] = interpolateLinear(ws[i2], ws[i2 + 1], xe1[i], xe[i], xe2[i]);
 
-            // Linearly interpolate the vertex color of a polygon edge
-            // The color values are expanded to 9 bits during interpolation for extra precision
-            re[i] = interpolateLinear(((vertices[v[i2]]->color >> 0) & 0x3F) << 3, ((vertices[v[i2 + 1]]->color >> 0) & 0x3F) << 3, xe1[i], xe[i], xe2[i]);
-            ge[i] = interpolateLinear(((vertices[v[i2]]->color >> 6) & 0x3F) << 3, ((vertices[v[i2 + 1]]->color >> 6) & 0x3F) << 3, xe1[i], xe[i], xe2[i]);
-            be[i] = interpolateLinear(((vertices[v[i2]]->color >> 12) & 0x3F) << 3, ((vertices[v[i2 + 1]]->color >> 12) & 0x3F) << 3, xe1[i], xe[i], xe2[i]);
+            // Linearly interpolate the vertex color of a polygon edge, at 9 bits
+            re[i] = interpolateLinear(color9(vertices[v[i2]]->color >> 0), color9(vertices[v[i2 + 1]]->color >> 0), xe1[i], xe[i], xe2[i]);
+            ge[i] = interpolateLinear(color9(vertices[v[i2]]->color >> 6), color9(vertices[v[i2 + 1]]->color >> 6), xe1[i], xe[i], xe2[i]);
+            be[i] = interpolateLinear(color9(vertices[v[i2]]->color >> 12), color9(vertices[v[i2 + 1]]->color >> 12), xe1[i], xe[i], xe2[i]);
 
             // Linearly interpolate the texture coordinates of a polygon edge
             // Interpolation is unsigned, so temporarily convert the signed values to unsigned
@@ -1673,11 +1680,10 @@ void Gpu3DRenderer::getSpan(int line, int polygonIndex, Span &span) {
             // Interpolate the W value of a polygon edge using a factor
             we[i] = interpolateFactor(factor, 9, ws[i2], ws[i2 + 1]);
 
-            // Interpolate the vertex color of a polygon edge using a factor
-            // The color values are expanded to 9 bits during interpolation for extra precision
-            re[i] = interpolateFactor(factor, 9, ((vertices[v[i2]]->color >> 0) & 0x3F) << 3, ((vertices[v[i2 + 1]]->color >> 0) & 0x3F) << 3);
-            ge[i] = interpolateFactor(factor, 9, ((vertices[v[i2]]->color >> 6) & 0x3F) << 3, ((vertices[v[i2 + 1]]->color >> 6) & 0x3F) << 3);
-            be[i] = interpolateFactor(factor, 9, ((vertices[v[i2]]->color >> 12) & 0x3F) << 3, ((vertices[v[i2 + 1]]->color >> 12) & 0x3F) << 3);
+            // Interpolate the vertex color of a polygon edge using a factor, at 9 bits
+            re[i] = interpolateFactor(factor, 9, color9(vertices[v[i2]]->color >> 0), color9(vertices[v[i2 + 1]]->color >> 0));
+            ge[i] = interpolateFactor(factor, 9, color9(vertices[v[i2]]->color >> 6), color9(vertices[v[i2 + 1]]->color >> 6));
+            be[i] = interpolateFactor(factor, 9, color9(vertices[v[i2]]->color >> 12), color9(vertices[v[i2 + 1]]->color >> 12));
 
             // Interpolate the texture coordinates of a polygon edge using a factor
             // Interpolation is unsigned, so temporarily convert the signed values to unsigned
