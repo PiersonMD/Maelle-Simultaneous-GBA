@@ -330,11 +330,10 @@ void Spu::runGbaSample() {
             data[i] = (gbaSoundTimers[i] < duty) ? -0x80 : 0x80;
 
             // Run the length counter at 256Hz when enabled
-            if (gbaFrameSequencer % 128 == 0 && (gbaSoundCntX[i] & BIT(14)) && (gbaSoundCntH[i] & 0x003F)) {
-                // Decrement the length counter
-                gbaSoundCntH[i] = (gbaSoundCntH[i] & ~0x003F) | ((gbaSoundCntH[i] & 0x003F) - 1);
-
-                // Disable the channel when the counter hits zero
+            // A length of n plays for (64 - n) / 256 seconds (GBATEK), so the count goes up and the channel stops
+            // when it wraps to zero, which leaves a full length for a restart without a new one
+            if (gbaFrameSequencer % 128 == 0 && (gbaSoundCntX[i] & BIT(14))) {
+                gbaSoundCntH[i] = (gbaSoundCntH[i] & ~0x003F) | ((gbaSoundCntH[i] + 1) & 0x003F);
                 if ((gbaSoundCntH[i] & 0x003F) == 0)
                     gbaMainSoundCntX &= ~BIT(i);
             }
@@ -385,11 +384,9 @@ void Spu::runGbaSample() {
                 data[2] >>= 4;
 
             // Run the length counter at 256Hz when enabled
-            if (gbaFrameSequencer % 128 == 0 && (gbaSoundCntX[2] & BIT(14)) && (gbaSoundCntH[2] & 0x00FF)) {
-                // Decrement the length counter
-                gbaSoundCntH[2] = (gbaSoundCntH[2] & ~0x00FF) | ((gbaSoundCntH[2] & 0x00FF) - 1);
-
-                // Disable the channel when the counter hits zero
+            // A length of n plays for (256 - n) / 256 seconds, counting up like the tone channels
+            if (gbaFrameSequencer % 128 == 0 && (gbaSoundCntX[2] & BIT(14))) {
+                gbaSoundCntH[2] = (gbaSoundCntH[2] & ~0x00FF) | ((gbaSoundCntH[2] + 1) & 0x00FF);
                 if ((gbaSoundCntH[2] & 0x00FF) == 0)
                     gbaMainSoundCntX &= ~BIT(2);
             }
@@ -411,8 +408,9 @@ void Spu::runGbaSample() {
         // Run the noise channel
         if (gbaMainSoundCntX & BIT(3)) {
             // Decrement and reload the sound timer
-            // Each reload advances the random generator
-            gbaSoundTimers[3] -= 16;
+            // Each reload advances the random generator, at 524288 Hz / r / 2^(s+1) with r = 0 as 0.5 (GBATEK): the
+            // timer counts 4.19 MHz cycles, 128 to a 32768 Hz sample, and reloads with r * 16 (8 for 0) shifted by s
+            gbaSoundTimers[3] -= 128;
             while ((gbaSoundTimers[3]) <= 0) {
                 int divisor = (gbaSoundCntX[3] & 0x0007) * 16;
                 if (divisor == 0) divisor = 8;
@@ -430,11 +428,9 @@ void Spu::runGbaSample() {
             data[3] = (gbaNoiseValue & BIT(15)) ? 0x80 : -0x80;
 
             // Run the length counter at 256Hz when enabled
-            if (gbaFrameSequencer % 128 == 0 && (gbaSoundCntX[3] & BIT(14)) && (gbaSoundCntH[3] & 0x003F)) {
-                // Decrement the length counter
-                gbaSoundCntH[3] = (gbaSoundCntH[3] & ~0x003F) | ((gbaSoundCntH[3] & 0x003F) - 1);
-
-                // Disable the channel when the counter hits zero
+            // A length of n plays for (64 - n) / 256 seconds, counting up like the tone channels
+            if (gbaFrameSequencer % 128 == 0 && (gbaSoundCntX[3] & BIT(14))) {
+                gbaSoundCntH[3] = (gbaSoundCntH[3] & ~0x003F) | ((gbaSoundCntH[3] + 1) & 0x003F);
                 if ((gbaSoundCntH[3] & 0x003F) == 0)
                     gbaMainSoundCntX &= ~BIT(3);
             }
