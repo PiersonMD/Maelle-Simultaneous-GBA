@@ -623,6 +623,7 @@ void Core::enterGbaMode() {
     // Reset the system for GBA mode
     memory.updateMap7(0x00000000, 0xFFFFFFFF);
     interpreter[1].init();
+    interpreter[1].gbaTimed = true;
     rtc.enterGbaMode();
     memory.writeGbaWaitCnt(0xFFFF, 0); // WAITCNT starts at 0
     gbaSerial.reset();

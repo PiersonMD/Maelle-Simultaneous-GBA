@@ -51,9 +51,10 @@ void Interpreter::saveState(FILE *file) {
     fwrite(&ie, sizeof(ie), 1, file);
     fwrite(&irf, sizeof(irf), 1, file);
     fwrite(&postFlg, sizeof(postFlg), 1, file);
+    fwrite(&gbaPrefetchPc, sizeof(gbaPrefetchPc), 1, file);
 }
 
-void Interpreter::loadState(FILE *file, uint32_t) {
+void Interpreter::loadState(FILE *file, uint32_t version) {
     // Read state data from the file
     fread(pipeline, 4, sizeof(pipeline) / 4, file);
     fread(registersUsr, 4, sizeof(registersUsr) / 4, file);
@@ -75,6 +76,11 @@ void Interpreter::loadState(FILE *file, uint32_t) {
     fread(&ie, sizeof(ie), 1, file);
     fread(&irf, sizeof(irf), 1, file);
     fread(&postFlg, sizeof(postFlg), 1, file);
+
+    // States from before GBA data accesses had wait states start with the prefetch buffer empty
+    gbaPrefetchPc = 0;
+    if (version >= 26)
+        fread(&gbaPrefetchPc, sizeof(gbaPrefetchPc), 1, file);
 
     // Update mapped registers
     swapRegisters(cpsr);
@@ -142,6 +148,9 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
         // The JIT leaves the pipeline empty if the ARM7 entered GBA mode while running compiled code
         if (arm.pipelineStale) arm.refillPipeline();
 
+        // Tasks can move the GBA CPU elsewhere, by an interrupt or a state, so look up its code's wait states again
+        if (_arm7 && !shift) arm.gbaCodeRegion();
+
         while (core.events[0].cycles > arm.cycles) {
             // Run compiled code if possible, falling back to the interpreter; the ARM7 doesn't have it in GBA mode
             // Blocks leave the global cycles at the start of their last instruction, so catch up after
@@ -164,7 +173,7 @@ template <bool _arm7, int shift> void Interpreter::runCoreSingle(Core &core) {
             if (!cycles) cycles = arm.runOpcode();
             if (shift < 0 || (!_arm7 && arm.fullSpeedItcm && itcm(pc))) cycles = arm.dsiCycles(cycles);
             else if (shift) cycles = arm.arm7Cycles(cycles, pc);
-            else if (_arm7) cycles += core.memory.gbaFetchWait[!(arm.cpsr & BIT(5))][(pc >> 24) & 0xF];
+            else if (_arm7) cycles = arm.gbaCycles(cycles, pc);
             arm.cycles = (core.globalCycles += cycles);
             if (!_arm7) EP_INC(EC_INTERP9);
         }
@@ -326,6 +335,62 @@ bool Interpreter::runArm7UntilArm9(Core &core) {
         if (core.globalCycles >= arm9.cycles) return true;
         stepArm7(core);
     }
+}
+
+int Interpreter::gbaStall(int wait, uint32_t pc) {
+    // Take off what the cartridge prefetch buffer hides of a data access to other memory while code runs from the
+    // cartridge, from mGBA's GBAMemoryStall: the buffer reads up to 8 halfwords ahead during the access, which turns
+    // the next code fetch from nonsequential to sequential and saves the sequential fetches it already made; the wait
+    // counts the access's own cycles as mGBA does, and so can go below them
+    int previous = 0, maxLoads = 8;
+    uint32_t distance = gbaPrefetchPc - pc;
+    if (distance < 16) {
+        previous = distance >> 1;
+        maxLoads -= previous;
+    }
+    int s = gbaCodeS16, stall = s + 1, loads = 1;
+    while (stall < wait && loads < maxLoads) {
+        stall += s;
+        loads++;
+    }
+    gbaPrefetchPc = pc + 2 * (loads + previous - 1);
+    return std::max(stall, wait) - gbaCodeN2S16 - (stall - 1);
+}
+
+void Interpreter::gbaCodeRegion() {
+    // Look up the wait states of fetching code where the GBA CPU runs now
+    Memory &mem = core->memory;
+    bool thumb = cpsr & BIT(5);
+    gbaCode = (*registers[15] >> 24) & 0xF;
+    gbaCodeS = mem.gbaWaitS[!thumb][gbaCode];
+    gbaCodeNS = mem.gbaWaitN[!thumb][gbaCode] - gbaCodeS;
+    gbaCodeS16 = mem.gbaWaitS[0][gbaCode];
+    gbaCodeN2S16 = mem.gbaWaitN[0][gbaCode] - gbaCodeS16 + 1;
+    gbaStep = thumb ? 2 : 4;
+}
+
+FORCE_INLINE int Interpreter::gbaCycles(int cycles, uint32_t pc) {
+    // Add the GBA wait states of an instruction run at the given PC to its cycles: its code fetch, sequential from the
+    // region it runs in; its data accesses, after which the next code fetch is nonsequential; and the two fetches that
+    // refill the pipeline if it jumped. These are mGBA's counts, whose cycles without wait states match the
+    // interpreter's: a load's or store's cycles beyond its wait states are 1 per access plus 1 for a load
+    cycles += gbaCodeS;
+    if (gbaDataCount) {
+        Memory &mem = core->memory;
+        uint32_t region = gbaDataFirst >> 24;
+        int own = gbaDataCount + gbaDataLoad, wait = own;
+        if (region < 0x10)
+            wait += mem.gbaWaitN[gbaDataWord][region] + (gbaDataCount - 1) * mem.gbaWaitS[gbaDataWord][region];
+        if (gbaDataFirst < 0x8000000 && gbaCode >= 0x8 && mem.gbaPrefetch)
+            wait = gbaStall(wait, pc);
+        cycles = std::max(cycles + wait - own + gbaCodeNS, 1);
+        gbaDataCount = 0;
+    }
+    if (*registers[15] != pc + gbaStep) {
+        gbaCodeRegion();
+        cycles += gbaCodeNS + 2 * gbaCodeS;
+    }
+    return cycles;
 }
 
 FORCE_INLINE int Interpreter::runOpcode() {

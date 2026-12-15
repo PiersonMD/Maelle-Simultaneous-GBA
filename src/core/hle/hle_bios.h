@@ -113,7 +113,12 @@ private:
     uint32_t waitMatched = 0; // What a GBA IntrWait matched when an interrupt ended it, for r0
     bool waitDone = false;
 
+    uint32_t gbaWaits = 0; // The wait states of the data accesses of the GBA function running
+
     void fillWords(uint32_t address, uint32_t words);
+    void gbaWait(uint32_t address, uint8_t size, bool sequential);
+    template <typename T> T dataRead(uint32_t address, bool sequential = false);
+    template <typename T> void dataWrite(uint32_t address, T value, bool sequential = false);
     int gbaCost(int function, uint32_t c0 = 0, uint32_t c1 = 0, uint32_t c2 = 0, uint32_t c3 = 0);
     bool gbaSourceOk(uint32_t src, uint32_t length);
     uint32_t gbaLoad16(uint32_t address);

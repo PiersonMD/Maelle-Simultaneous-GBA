@@ -56,9 +56,12 @@ public:
     static const int CLEAN_LINES = 64;
     uintptr_t cleanLines[CLEAN_LINES] = {};
 
-    // GBA wait states: WAITCNT, and the extra cycles a sequential 16-bit and 32-bit code fetch takes in each region
+    // GBA wait states: WAITCNT, the wait states of a sequential (also each code fetch) and a nonsequential 16-bit and
+    // 32-bit access in each region, and whether the cartridge prefetch buffer is on
     uint16_t gbaWaitCnt = 0;
-    uint8_t gbaFetchWait[2][16] = {};
+    uint8_t gbaWaitS[2][16] = {};
+    uint8_t gbaWaitN[2][16] = {};
+    bool gbaPrefetch = false;
     void writeGbaWaitCnt(uint16_t mask, uint16_t value);
 
     uint8_t palette[0x800] = {}; // 2KB palette

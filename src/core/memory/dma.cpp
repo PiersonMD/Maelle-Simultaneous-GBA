@@ -64,6 +64,24 @@ void Dma::transfer(int channel) {
         ((dmaCnt[channel] & BIT(26)) ? 4 : 8) : 0;
     unsigned int sent = 0;
 
+    // A GBA transfer stops the CPU until it ends: 2 cycles per unit, plus the wait states of reading and writing it,
+    // the first nonsequential and the rest sequential, and 2 more for the end when either side is outside the
+    // cartridge, as mGBA counts them; a halted CPU loses nothing
+    if (core->gbaMode && !core->interpreter[1].halted) {
+        bool sound = (mode == 6 && (channel == 1 || channel == 2)), word = sound || (dmaCnt[channel] & BIT(26));
+        uint32_t units = sound ? 4 : wordCounts[channel];
+        if (units) {
+            Memory &mem = core->memory;
+            uint32_t src = srcAddrs[channel] >> 24, dst = dstAddrs[channel] >> 24;
+            auto n = [&](uint32_t r) { return r < 0x10 ? mem.gbaWaitN[word][r] : 0; };
+            auto s = [&](uint32_t r) { return r < 0x10 ? mem.gbaWaitS[word][r] : 0; };
+            uint32_t stall = units * 2 + n(src) + n(dst) + (units - 1) * (s(src) + s(dst));
+            if (src < 0x8 || dst < 0x8) stall += 2;
+            Interpreter &cpu7 = core->interpreter[1];
+            cpu7.cycles = std::max(cpu7.cycles, core->globalCycles) + stall;
+        }
+    }
+
     // Perform the transfer
     if (core->gbaMode && mode == 6 && (channel == 1 || channel == 2)) { // GBA sound DMA
         LOG_INFO("ARM%d DMA channel %d transferring 4 words from 0x%X to 0x%X in mode %d\n",

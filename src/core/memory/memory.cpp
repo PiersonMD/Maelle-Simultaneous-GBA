@@ -3011,17 +3011,32 @@ void Memory::writeGbaWaitCnt(uint16_t mask, uint16_t value) {
     mask &= 0x5FFF;
     gbaWaitCnt = (gbaWaitCnt & ~mask) | (value & mask);
 
-    // Work out the extra cycles of a sequential code fetch in each region, from GBATEK: on-board WRAM has 2 wait
-    // states, palettes and VRAM none for 16 bits, and the three ROM areas their second access times from WAITCNT;
-    // a 32-bit fetch over the 16-bit buses is two accesses
-    uint8_t (&w16)[16] = gbaFetchWait[0], (&w32)[16] = gbaFetchWait[1];
-    memset(gbaFetchWait, 0, sizeof(gbaFetchWait));
-    w16[0x2] = 2, w32[0x2] = 5;
-    w32[0x5] = w32[0x6] = 1;
+    // Work out the wait states of a sequential and a nonsequential access in each region, from GBATEK, with mGBA's
+    // values: on-board WRAM has 2, palettes and VRAM 1 for 32 bits only, the three ROM areas and SRAM their times from
+    // WAITCNT, and a 32-bit access over the 16-bit buses is two accesses, the second sequential
+    static const uint8_t romWait[4] = { 4, 3, 2, 8 };
+    uint8_t (&s16)[16] = gbaWaitS[0], (&s32)[16] = gbaWaitS[1];
+    uint8_t (&n16)[16] = gbaWaitN[0], (&n32)[16] = gbaWaitN[1];
+    memset(gbaWaitS, 0, sizeof(gbaWaitS));
+    s16[0x2] = 2, s32[0x2] = 5;
+    s32[0x5] = s32[0x6] = 1;
     uint8_t s0 = (gbaWaitCnt & BIT(4)) ? 1 : 2, s1 = (gbaWaitCnt & BIT(7)) ? 1 : 4, s2 = (gbaWaitCnt & BIT(10)) ? 1 : 8;
-    w16[0x8] = w16[0x9] = s0, w32[0x8] = w32[0x9] = s0 * 2 + 1;
-    w16[0xA] = w16[0xB] = s1, w32[0xA] = w32[0xB] = s1 * 2 + 1;
-    w16[0xC] = w16[0xD] = s2, w32[0xC] = w32[0xD] = s2 * 2 + 1;
+    s16[0x8] = s16[0x9] = s0, s32[0x8] = s32[0x9] = s0 * 2 + 1;
+    s16[0xA] = s16[0xB] = s1, s32[0xA] = s32[0xB] = s1 * 2 + 1;
+    s16[0xC] = s16[0xD] = s2, s32[0xC] = s32[0xD] = s2 * 2 + 1;
+    memcpy(gbaWaitN, gbaWaitS, sizeof(gbaWaitN));
+    for (int i = 0; i < 3; i++) {
+        uint8_t n = romWait[(gbaWaitCnt >> (2 + i * 3)) & 0x3];
+        n16[0x8 + i * 2] = n16[0x9 + i * 2] = n;
+        n32[0x8 + i * 2] = n32[0x9 + i * 2] = n + 1 + s16[0x8 + i * 2];
+    }
+    uint8_t sram = romWait[gbaWaitCnt & 0x3];
+    s16[0xE] = s16[0xF] = n16[0xE] = n16[0xF] = sram;
+    s32[0xE] = s32[0xF] = n32[0xE] = n32[0xF] = sram * 2 + 1;
+
+    // The prefetch buffer fills from the cartridge while the CPU uses other memory
+    gbaPrefetch = gbaWaitCnt & BIT(14);
+    if (core->gbaMode) core->interpreter[1].gbaCodeRegion();
 }
 
 void Memory::writeGbaHaltCnt(uint8_t value) {

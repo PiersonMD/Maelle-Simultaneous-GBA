@@ -80,9 +80,10 @@ void HleBios::loadState(FILE *file, uint32_t) {
 }
 
 // How long the GBA BIOS's functions take, since games can depend on it: Mario & Luigi Superstar Saga's star only grows
-// when a frame's work, much of it CpuSet copies, runs past a V-blank. Each function counts the steps of its loops, and
-// its time is a base plus a cost per step, in 256ths of a cycle, fitted by least squares to the real BIOS's times in
-// Maelle (tests/hlebios' timing group, within 1% for each call timed there). RegisterRamReset, the waits and the
+// when a frame's work, much of it CpuSet copies, runs past a V-blank. Each function counts the steps of its loops and
+// the wait states of its data accesses, which depend on the memory it uses (see gbaWait); its time is those wait
+// states plus a base and a cost per step, in 256ths of a cycle, fitted by least squares to the real BIOS's times in
+// Maelle (tests/hlebios' timing group, within 2% for each call timed there). RegisterRamReset, the waits and the
 // sound driver (run as guest code, so timed as it runs) aren't in it
 enum GbaCostFunction {
     COST_CPUSET16_COPY, COST_CPUSET16_FILL, COST_CPUSET32_COPY, COST_CPUSET32_FILL, COST_CPUSET_NONE,
@@ -95,24 +96,46 @@ enum GbaCostFunction {
 static const int32_t gbaCosts[COST_COUNT][5] = {
     // Base, then the cost of each counted step; the counts are given where each function calls gbaCost. Fills and
     // calls that refuse their source were only timed whole, so they get the copies' base
-    { 97, 2816 }, { 97, 2048 }, { 95, 2560 }, { 95, 1793 }, { 95 }, // CpuSet: units
-    { 94, 5888 }, { 94, 3408 }, { 94 }, // CpuFastSet: blocks of 8 words
-    { 57, 0, 3328 }, { 60, 0, 3328 }, // Div and DivArm: quotient bits
-    { 48, 1751, 3246, 0, 3210 }, // Sqrt: doublings of the first guess, rounds, quotient bits
-    { 100 }, { 76 }, { 198, 0, 2816 }, // ArcTan, ArcTan2 on an axis, ArcTan2 otherwise: quotient bits
-    { 74, 19968 }, { 66, 12800 }, // BgAffineSet and ObjAffineSet: entries
-    { 141, 2096, 5740, 2096 }, // BitUnPack: bytes, units, words
-    { 81, 2560, 4608, 6400, 2304 }, { 91, 2506, 5507, 7177, 5760 }, // LZ77: flag bytes, literals, copies, bytes copied
-    { 111, 6912, 3840, 256, 2560 }, // Huffman: tree steps, units, words written, words read
-    { 97, 150, 7844, 1987 }, { 98, 4488, 8193, 3894 }, // Run-length: literal runs, repeated runs, bytes
-    { 81, 3328 }, { 84, 4736 }, { 81, 3328 }, // Diff8 and Diff16: units
-    { 141 }, { 41011 }, { 71, 15745 } // MidiKey2Freq, GetBiosChecksum, SoundBias: steps
+    { 163, 2816 }, { 164, 2048 }, { 161, 2560 }, { 161, 1793 }, { 161 }, // CpuSet: units
+    { 210, 5888 }, { 210, 3408 }, { 210 }, // CpuFastSet: blocks of 8 words
+    { 93, 0, 3328 }, { 96, 0, 3328 }, // Div and DivArm: quotient bits
+    { 95, 1751, 3246, 0, 3210 }, // Sqrt: doublings of the first guess, rounds, quotient bits
+    { 136 }, { 162 }, { 284, 0, 2816 }, // ArcTan, ArcTan2 on an axis, ArcTan2 otherwise: quotient bits
+    { 190, 19968 }, { 142, 12800 }, // BgAffineSet and ObjAffineSet: entries
+    { 342, 2976, 6010, 2096 }, // BitUnPack: bytes, units, words
+    { 157, 2560, 4608, 6912, 2304 }, { 207, 2468, 5518, 7690, 5760 }, // LZ77: flag bytes, literals, copies, bytes copied
+    { 242, 7424, 5120, 256, 2560 }, // Huffman: tree steps, units, words written, words read
+    { 183, 158, 7840, 1987 }, { 180, 12376, 9570, 4927 }, // Run-length: literal runs, repeated runs, bytes
+    { 137, 3328 }, { 170, 4736 }, { 137, 3328 }, // Diff8 and Diff16: units
+    { 232 }, { 41047 }, { 107, 15745 } // MidiKey2Freq, GetBiosChecksum, SoundBias: steps
 };
 
 int HleBios::gbaCost(int function, uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) {
+    // The wait states of the function's own data accesses go on top of the fitted costs
     const int32_t *k = gbaCosts[function];
     int64_t cycles = k[0] + ((int64_t(k[1]) * c0 + int64_t(k[2]) * c1 + int64_t(k[3]) * c2 + int64_t(k[4]) * c3) >> 8);
+    cycles += gbaWaits;
+    gbaWaits = 0;
     return std::max<int64_t>(3, cycles);
+}
+
+void HleBios::gbaWait(uint32_t address, uint8_t size, bool sequential) {
+    // Count the wait states of a GBA function's data access, which the real BIOS makes one at a time from its own
+    // code, except for CpuFastSet's blocks of 8 words
+    uint8_t region = address >> 24, word = (size == 4);
+    if (region < 0x10) gbaWaits += (sequential ? core->memory.gbaWaitS : core->memory.gbaWaitN)[word][region];
+}
+
+template <typename T> T HleBios::dataRead(uint32_t address, bool sequential) {
+    // Read data for a function, counting its wait states for the GBA
+    if (swiTable == swiTableGba) gbaWait(address, sizeof(T), sequential);
+    return core->memory.read<T>(arm7, address);
+}
+
+template <typename T> void HleBios::dataWrite(uint32_t address, T value, bool sequential) {
+    // Write data for a function, counting its wait states for the GBA
+    if (swiTable == swiTableGba) gbaWait(address, sizeof(T), sequential);
+    core->memory.write<T>(arm7, address, value);
 }
 
 int HleBios::execute(uint8_t vector, uint32_t **registers) {
@@ -132,6 +155,7 @@ int HleBios::execute(uint8_t vector, uint32_t **registers) {
             return core->interpreter[arm7].enterBios(guest->entries[comment]);
         }
         uint8_t last = (swiTable == swiTableGba) ? 0x2B : 0x20;
+        gbaWaits = 0;
         return (this->*swiTable[std::min<uint8_t>(comment, last)])(registers);
     }
 
@@ -783,22 +807,21 @@ const uint16_t HleBios::affineTable[0x100] = {
 int HleBios::swiBgAffineSet(uint32_t **registers) {
     // 20-byte sources (centre, display point, scales, angle and 2 bytes unused) into 16-byte BG parameters; pb is the
     // negated product, shifted before it's negated. r0, r1 and r3 are left as the BIOS leaves them
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1];
     for (int32_t count = *registers[2]; --count >= 0; src += 20, dst += 16) {
-        uint32_t angle = mem.read<uint16_t>(arm7, src + 16) >> 8;
+        uint32_t angle = dataRead<uint16_t>(src + 16) >> 8;
         int32_t cos = int16_t(affineTable[(angle + 0x40) & 0xFF]), sin = int16_t(affineTable[angle]);
-        int32_t scaleX = int16_t(mem.read<uint16_t>(arm7, src + 12)), scaleY = int16_t(mem.read<uint16_t>(arm7, src + 14));
+        int32_t scaleX = int16_t(dataRead<uint16_t>(src + 12)), scaleY = int16_t(dataRead<uint16_t>(src + 14));
         int32_t pa = (cos * scaleX) >> 14, pb = (sin * scaleX) >> 14, pc = (sin * scaleY) >> 14, pd = (cos * scaleY) >> 14;
-        uint32_t centreX = mem.read<uint32_t>(arm7, src), centreY = mem.read<uint32_t>(arm7, src + 4);
-        uint32_t display = mem.read<uint32_t>(arm7, src + 8);
+        uint32_t centreX = dataRead<uint32_t>(src), centreY = dataRead<uint32_t>(src + 4);
+        uint32_t display = dataRead<uint32_t>(src + 8);
         int32_t dispX = int16_t(display), dispY = int32_t(display) >> 16;
-        mem.write<uint32_t>(arm7, dst + 8, centreX + pa * -dispX + pb * dispY);
-        mem.write<uint32_t>(arm7, dst + 12, centreY + pc * -dispX + pd * -dispY);
-        mem.write<uint16_t>(arm7, dst + 0, pa);
-        mem.write<uint16_t>(arm7, dst + 2, -pb);
-        mem.write<uint16_t>(arm7, dst + 4, pc);
-        mem.write<uint16_t>(arm7, dst + 6, pd);
+        dataWrite<uint32_t>(dst + 8, centreX + pa * -dispX + pb * dispY);
+        dataWrite<uint32_t>(dst + 12, centreY + pc * -dispX + pd * -dispY);
+        dataWrite<uint16_t>(dst + 0, pa);
+        dataWrite<uint16_t>(dst + 2, -pb);
+        dataWrite<uint16_t>(dst + 4, pc);
+        dataWrite<uint16_t>(dst + 6, pd);
         *registers[3] = pa;
     }
     *registers[0] = src;
@@ -808,15 +831,14 @@ int HleBios::swiBgAffineSet(uint32_t **registers) {
 
 int HleBios::swiObjAffineSet(uint32_t **registers) {
     // 8-byte sources (scales, angle and 2 bytes unused) into parameters r3 bytes apart; r0 and r1 are left advanced
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], stride = *registers[3];
     for (int32_t count = *registers[2]; --count >= 0; src += 8) {
-        uint32_t angle = mem.read<uint16_t>(arm7, src + 4) >> 8;
+        uint32_t angle = dataRead<uint16_t>(src + 4) >> 8;
         int32_t cos = int16_t(affineTable[(angle + 0x40) & 0xFF]), sin = int16_t(affineTable[angle]);
-        int32_t scaleX = int16_t(mem.read<uint16_t>(arm7, src)), scaleY = int16_t(mem.read<uint16_t>(arm7, src + 2));
+        int32_t scaleX = int16_t(dataRead<uint16_t>(src)), scaleY = int16_t(dataRead<uint16_t>(src + 2));
         int32_t values[4] = { (cos * scaleX) >> 14, -((sin * scaleX) >> 14), (sin * scaleY) >> 14, (cos * scaleY) >> 14 };
         for (int i = 0; i < 4; i++, dst += stride)
-            mem.write<uint16_t>(arm7, dst, values[i]);
+            dataWrite<uint16_t>(dst, values[i]);
     }
     *registers[0] = src;
     *registers[1] = dst;
@@ -1240,19 +1262,18 @@ bool HleBios::gbaSourceOk(uint32_t src, uint32_t length) {
 
 uint32_t HleBios::gbaLoad16(uint32_t address) {
     // A halfword load from an odd address comes rotated on the ARM7TDMI
-    uint32_t value = core->memory.read<uint16_t>(1, address);
+    uint32_t value = dataRead<uint16_t>(address);
     return (address & 1) ? ((value >> 8) | (value << 24)) : value;
 }
 
 uint32_t HleBios::gbaLoad32(uint32_t address) {
     // A word load from an unaligned address comes rotated
-    uint32_t value = core->memory.read<uint32_t>(1, address);
+    uint32_t value = dataRead<uint32_t>(address);
     int shift = (address & 3) * 8;
     return shift ? ((value >> shift) | (value << (32 - shift))) : value;
 }
 
 int HleBios::swiCpuSetGba(uint32_t **registers) {
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], control = *registers[2], value = *registers[3];
     uint32_t length = (control & 0x1FFFFF) << 2, units = 0;
     int cost = COST_CPUSET_NONE;
@@ -1261,13 +1282,13 @@ int HleBios::swiCpuSetGba(uint32_t **registers) {
             uint32_t end = dst + length;
             cost = (control & BIT(24)) ? COST_CPUSET32_FILL : COST_CPUSET32_COPY;
             if (control & BIT(24)) {
-                value = mem.read<uint32_t>(1, src);
+                value = dataRead<uint32_t>(src);
                 src += 4;
-                for (; int32_t(dst) < int32_t(end); dst += 4, units++) mem.write<uint32_t>(1, dst, value);
+                for (; int32_t(dst) < int32_t(end); dst += 4, units++) dataWrite<uint32_t>(dst, value);
             }
             else {
                 for (; int32_t(dst) < int32_t(end); dst += 4, src += 4, units++)
-                    mem.write<uint32_t>(1, dst, value = mem.read<uint32_t>(1, src));
+                    dataWrite<uint32_t>(dst, value = dataRead<uint32_t>(src));
             }
         }
         else {
@@ -1276,11 +1297,11 @@ int HleBios::swiCpuSetGba(uint32_t **registers) {
             units = std::max<int32_t>(0, (int32_t(length) + 1) >> 1);
             if (control & BIT(24)) {
                 value = gbaLoad16(src);
-                for (uint32_t i = 0; int32_t(i) < int32_t(length); i += 2) mem.write<uint16_t>(1, dst + i, value);
+                for (uint32_t i = 0; int32_t(i) < int32_t(length); i += 2) dataWrite<uint16_t>(dst + i, value);
             }
             else {
                 for (uint32_t i = 0; int32_t(i) < int32_t(length); i += 2)
-                    mem.write<uint16_t>(1, dst + i, value = gbaLoad16(src + i));
+                    dataWrite<uint16_t>(dst + i, value = gbaLoad16(src + i));
             }
         }
     }
@@ -1292,24 +1313,23 @@ int HleBios::swiCpuSetGba(uint32_t **registers) {
 
 int HleBios::swiCpuFastSetGba(uint32_t **registers) {
     // Whole blocks of 8 words, so counts round up to a multiple of 8
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], control = *registers[2];
     uint32_t length = (control & 0x1FFFFF) << 2;
     if (!gbaSourceOk(src, length)) return gbaCost(COST_FASTSET_NONE);
     uint32_t end = dst + length, last = *registers[3], blocks = 0;
     bool fill = control & BIT(24);
     if (fill) {
-        uint32_t value = mem.read<uint32_t>(1, src);
+        uint32_t value = dataRead<uint32_t>(src);
         for (; int32_t(dst) < int32_t(end); dst += 32, blocks++)
-            for (int i = 0; i < 8; i++) mem.write<uint32_t>(1, dst + i * 4, value);
+            for (int i = 0; i < 8; i++) dataWrite<uint32_t>(dst + i * 4, value, i);
         last = value;
     }
     else {
         for (; int32_t(dst) < int32_t(end); dst += 32, src += 32, blocks++) {
             for (int i = 0; i < 8; i++) {
-                uint32_t value = mem.read<uint32_t>(1, src + i * 4);
+                uint32_t value = dataRead<uint32_t>(src + i * 4, i);
                 if (i == 1) last = value;
-                mem.write<uint32_t>(1, dst + i * 4, value);
+                dataWrite<uint32_t>(dst + i * 4, value, i);
             }
         }
     }
@@ -1321,16 +1341,15 @@ int HleBios::swiCpuFastSetGba(uint32_t **registers) {
 
 int HleBios::swiBitUnpackGba(uint32_t **registers) {
     // Units from the low bits up, with the offset added to non-zero ones, or all with bit 31 of it set
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], info = *registers[2];
-    uint32_t length = mem.read<uint16_t>(1, info), bytes = 0, units = 0, words = 0;
+    uint32_t length = dataRead<uint16_t>(info), bytes = 0, units = 0, words = 0;
     if (!gbaSourceOk(src, length)) return gbaCost(COST_BITUNPACK);
-    uint32_t srcWidth = mem.read<uint8_t>(1, info + 2), dstWidth = mem.read<uint8_t>(1, info + 3);
-    uint32_t offsetWord = mem.read<uint32_t>(1, info + 4), offset = offsetWord & 0x7FFFFFFF;
+    uint32_t srcWidth = dataRead<uint8_t>(info + 2), dstWidth = dataRead<uint8_t>(info + 3);
+    uint32_t offsetWord = dataRead<uint32_t>(info + 4), offset = offsetWord & 0x7FFFFFFF;
     bool zeros = offsetWord >> 31;
     uint32_t out = 0, bits = 0;
     while (int32_t(--length) >= 0) {
-        uint32_t mask = 0xFF >> (8 - srcWidth), byte = mem.read<uint8_t>(1, src++);
+        uint32_t mask = 0xFF >> (8 - srcWidth), byte = dataRead<uint8_t>(src++);
         bytes++;
         for (uint32_t shift = 0; shift < 8; shift += srcWidth, mask <<= srcWidth, units++) {
             uint32_t unit = (byte & mask) >> shift;
@@ -1338,7 +1357,7 @@ int HleBios::swiBitUnpackGba(uint32_t **registers) {
             out |= unit << bits;
             bits += dstWidth;
             if (int32_t(bits) >= 32) {
-                mem.write<uint32_t>(1, dst, out);
+                dataWrite<uint32_t>(dst, out);
                 dst += 4;
                 out = bits = 0;
                 words++;
@@ -1353,28 +1372,27 @@ int HleBios::swiBitUnpackGba(uint32_t **registers) {
 
 int HleBios::swiLz77Gba(uint32_t **registers) {
     // LZ77 a byte at a time (SWI 0x11)
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], last = *registers[3];
     uint32_t flagBytes = 0, literals = 0, copies = 0, copied = 0;
     int32_t size = gbaLoad32(src) >> 8;
     src += 4;
     if (gbaSourceOk(src, size)) {
         while (size > 0) {
-            uint32_t flags = mem.read<uint8_t>(1, src++);
+            uint32_t flags = dataRead<uint8_t>(src++);
             flagBytes++;
             for (int block = 8; --block >= 0 && size > 0; flags <<= 1) {
                 if (!(flags & 0x80)) {
-                    mem.write<uint8_t>(1, dst++, mem.read<uint8_t>(1, src++));
+                    dataWrite<uint8_t>(dst++, dataRead<uint8_t>(src++));
                     size--;
                     literals++;
                     continue;
                 }
-                uint32_t first = mem.read<uint8_t>(1, src++);
+                uint32_t first = dataRead<uint8_t>(src++);
                 int32_t length = 3 + (first >> 4);
-                uint32_t disp = (((first & 0xF) << 8) | mem.read<uint8_t>(1, src++)) + 1;
+                uint32_t disp = (((first & 0xF) << 8) | dataRead<uint8_t>(src++)) + 1;
                 size -= length;
                 copies++;
-                do mem.write<uint8_t>(1, dst, mem.read<uint8_t>(1, dst - disp)), dst++, copied++; while (--length > 0);
+                do dataWrite<uint8_t>(dst, dataRead<uint8_t>(dst - disp)), dst++, copied++; while (--length > 0);
                 last = 0;
             }
         }
@@ -1388,30 +1406,29 @@ int HleBios::swiLz77Gba(uint32_t **registers) {
 int HleBios::swiLz77VramGba(uint32_t **registers) {
     // LZ77 a halfword at a time (SWI 0x12): copies read back from what's been stored, so a copy from the byte just
     // before a pending one reads what memory had there
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], pending = 0, shift = 0;
     uint32_t flagBytes = 0, literals = 0, copies = 0, copied = 0;
     int32_t size = gbaLoad32(src) >> 8;
     src += 4;
     if (gbaSourceOk(src, size)) {
         while (size > 0) {
-            uint32_t flags = mem.read<uint8_t>(1, src++);
+            uint32_t flags = dataRead<uint8_t>(src++);
             flagBytes++;
             for (int block = 8; --block >= 0 && size > 0; flags <<= 1) {
                 if (!(flags & 0x80)) {
-                    pending |= mem.read<uint8_t>(1, src++) << shift;
+                    pending |= dataRead<uint8_t>(src++) << shift;
                     size--;
                     literals++;
                     if (!(shift ^= 8)) {
-                        mem.write<uint16_t>(1, dst, pending);
+                        dataWrite<uint16_t>(dst, pending);
                         dst += 2;
                         pending = 0;
                     }
                     continue;
                 }
-                uint32_t first = mem.read<uint8_t>(1, src++);
+                uint32_t first = dataRead<uint8_t>(src++);
                 int32_t length = 3 + (first >> 4);
-                uint32_t disp = (((first & 0xF) << 8) | mem.read<uint8_t>(1, src++)) + 1;
+                uint32_t disp = (((first & 0xF) << 8) | dataRead<uint8_t>(src++)) + 1;
                 uint32_t lane = (8 - shift) ^ ((disp & 1) << 3);
                 size -= length;
                 copies++;
@@ -1419,10 +1436,10 @@ int HleBios::swiLz77VramGba(uint32_t **registers) {
                     lane ^= 8;
                     copied++;
                     uint32_t back = ((disp + ((8 - shift) >> 3)) >> 1) << 1;
-                    uint32_t half = mem.read<uint16_t>(1, dst - back);
+                    uint32_t half = dataRead<uint16_t>(dst - back);
                     pending |= ((half & (0xFF << lane)) >> lane) << shift;
                     if (!(shift ^= 8)) {
-                        mem.write<uint16_t>(1, dst, pending);
+                        dataWrite<uint16_t>(dst, pending);
                         dst += 2;
                         pending = 0;
                     }
@@ -1439,29 +1456,28 @@ int HleBios::swiLz77VramGba(uint32_t **registers) {
 int HleBios::swiHuffGba(uint32_t **registers) {
     // Huffman, read a word at a time most significant bit first and written a word at a time; only the source's
     // start is checked
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], value = *registers[3];
     uint32_t steps = 0, units = 0, words = 0, srcWords = 0;
     if (src & 0xE000000) {
-        uint32_t bits = mem.read<uint8_t>(1, src) & 0xF, perWord = (bits & 7) + 4, count = 0;
-        int32_t size = mem.read<uint32_t>(1, src) >> 8;
+        uint32_t bits = dataRead<uint8_t>(src) & 0xF, perWord = (bits & 7) + 4, count = 0;
+        int32_t size = dataRead<uint32_t>(src) >> 8;
         uint32_t root = src + 5, node = root;
-        src = src + 4 + ((mem.read<uint8_t>(1, src + 4) + 1) << 1);
+        src = src + 4 + ((dataRead<uint8_t>(src + 4) + 1) << 1);
         value = 0;
         while (size > 0) {
             uint32_t word = gbaLoad32(src);
             src += 4;
             srcWords++;
             for (int bit = 32; --bit >= 0 && size > 0; word <<= 1) {
-                uint32_t right = word >> 31, entry = mem.read<uint8_t>(1, node);
+                uint32_t right = word >> 31, entry = dataRead<uint8_t>(node);
                 steps++;
                 node = ((node >> 1) << 1) + (((entry & 0x3F) + 1) << 1) + right;
                 if (!((entry << right) & 0x80)) continue;
-                value = (value >> bits) | (mem.read<uint8_t>(1, node) << (32 - bits));
+                value = (value >> bits) | (dataRead<uint8_t>(node) << (32 - bits));
                 node = root;
                 units++;
                 if (++count == perWord) {
-                    mem.write<uint32_t>(1, dst, value);
+                    dataWrite<uint32_t>(dst, value);
                     dst += 4;
                     size -= 4;
                     count = 0;
@@ -1478,39 +1494,39 @@ int HleBios::swiHuffGba(uint32_t **registers) {
 
 int HleBios::swiRunlenGba(uint32_t **registers) {
     // Run-length data a byte (SWI 0x14) or a halfword (SWI 0x15) at a time
-    Memory &mem = core->memory;
-    bool vram = *registers[15] && mem.read<uint8_t>(1, *registers[15] - ((core->interpreter[1].isThumb()) ? 4 : 6)) == 0x15;
+    bool vram = *registers[15] &&
+        core->memory.read<uint8_t>(1, *registers[15] - ((core->interpreter[1].isThumb()) ? 4 : 6)) == 0x15;
     uint32_t src = *registers[0], dst = *registers[1], pending = 0, shift = 0, literalRuns = 0, repeatRuns = 0;
     uint32_t bytes = 0;
-    int32_t size = mem.read<uint32_t>(1, src) >> 8;
+    int32_t size = dataRead<uint32_t>(src) >> 8;
     src += 4;
     auto put = [&](uint32_t byte) {
         bytes++;
         if (!vram) {
-            mem.write<uint8_t>(1, dst++, byte);
+            dataWrite<uint8_t>(dst++, byte);
             return;
         }
         pending |= byte << shift;
         if (!(shift ^= 8)) {
-            mem.write<uint16_t>(1, dst, pending);
+            dataWrite<uint16_t>(dst, pending);
             dst += 2;
             pending = 0;
         }
     };
     if (gbaSourceOk(src, size)) {
         while (size > 0) {
-            uint32_t flag = mem.read<uint8_t>(1, src++);
+            uint32_t flag = dataRead<uint8_t>(src++);
             int32_t count = flag & 0x7F;
             if (!(flag & 0x80)) {
                 size -= ++count;
                 literalRuns++;
-                do put(mem.read<uint8_t>(1, src++)); while (--count > 0);
+                do put(dataRead<uint8_t>(src++)); while (--count > 0);
             }
             else {
                 count += 3;
                 repeatRuns++;
                 size -= count;
-                uint32_t byte = mem.read<uint8_t>(1, src++);
+                uint32_t byte = dataRead<uint8_t>(src++);
                 do put(byte); while (--count > 0);
             }
         }
@@ -1523,28 +1539,28 @@ int HleBios::swiRunlenGba(uint32_t **registers) {
 
 int HleBios::swiDiff8Gba(uint32_t **registers) {
     // 8-bit differences written a byte (SWI 0x16) or a halfword (SWI 0x17) at a time
-    Memory &mem = core->memory;
-    bool vram = mem.read<uint8_t>(1, *registers[15] - ((core->interpreter[1].isThumb()) ? 4 : 6)) == 0x17;
+    uint32_t swi = *registers[15] - ((core->interpreter[1].isThumb()) ? 4 : 6);
+    bool vram = core->memory.read<uint8_t>(1, swi) == 0x17;
     uint32_t src = *registers[0], dst = *registers[1], units = 0;
-    int32_t size = mem.read<uint32_t>(1, src) >> 8;
+    int32_t size = dataRead<uint32_t>(src) >> 8;
     src += 4;
     if (gbaSourceOk(src, size)) {
         units = size;
-        uint32_t value = mem.read<uint8_t>(1, src++);
+        uint32_t value = dataRead<uint8_t>(src++);
         if (!vram) {
-            mem.write<uint8_t>(1, dst++, value);
+            dataWrite<uint8_t>(dst++, value);
             while (--size > 0) {
-                value += mem.read<uint8_t>(1, src++);
-                mem.write<uint8_t>(1, dst++, value);
+                value += dataRead<uint8_t>(src++);
+                dataWrite<uint8_t>(dst++, value);
             }
         }
         else {
             uint32_t pending = value, shift = 8;
             while (--size > 0) {
-                value += mem.read<uint8_t>(1, src++);
+                value += dataRead<uint8_t>(src++);
                 pending |= (value & 0xFF) << shift;
                 if (!(shift ^= 8)) {
-                    mem.write<uint16_t>(1, dst, pending);
+                    dataWrite<uint16_t>(dst, pending);
                     dst += 2;
                     pending = 0;
                 }
@@ -1559,22 +1575,21 @@ int HleBios::swiDiff8Gba(uint32_t **registers) {
 
 int HleBios::swiDiff16Gba(uint32_t **registers) {
     // 16-bit differences; r3 is left with the last difference read
-    Memory &mem = core->memory;
     uint32_t src = *registers[0], dst = *registers[1], units = 0;
-    int32_t size = mem.read<uint32_t>(1, src) >> 8;
+    int32_t size = dataRead<uint32_t>(src) >> 8;
     src += 4;
     if (gbaSourceOk(src, size)) {
         units = (size + 1) >> 1;
         uint32_t value = gbaLoad16(src);
         src += 2;
-        mem.write<uint16_t>(1, dst, value);
+        dataWrite<uint16_t>(dst, value);
         dst += 2;
         while ((size -= 2) > 0) {
             uint32_t diff = gbaLoad16(src);
             value += diff;
             *registers[3] = diff;
             src += 2;
-            mem.write<uint16_t>(1, dst, value);
+            dataWrite<uint16_t>(dst, value);
             dst += 2;
         }
     }

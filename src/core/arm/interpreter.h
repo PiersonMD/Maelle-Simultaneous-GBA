@@ -31,6 +31,7 @@ class HleBios;
 class Interpreter {
     friend class Core;
     friend class Spu;
+    friend class Dma;
 public:
     friend class Jit;
     HleBios *bios = nullptr;
@@ -38,6 +39,8 @@ public:
     uint8_t halted = 0;
     bool fullSpeedWram = false; // Whether the ARM7 only counts its cycles double in main RAM, set once the core starts
     bool fullSpeedItcm = false; // Whether the ARM9 counts its cycles half in its instruction TCM, see Cartridge::loadRom
+    bool gbaTimed = false; // Whether data accesses count GBA wait states, set for the ARM7 in GBA mode
+    void gbaCodeRegion();
 #ifdef STATE_DEBUG
     uint32_t wakes = 0; // Times the CPU has been woken from halting
 #endif
@@ -113,6 +116,18 @@ private:
     uint32_t cycles = 0;
     bool dsiCycle = false;
 
+    // The data accesses of the GBA instruction running, for its wait states: how many, whether the first was a load
+    // and a word, and where it went; an instruction's accesses go one after another, as in a block transfer, so only
+    // the first is nonsequential. And how far the cartridge prefetch buffer has read ahead, as mGBA keeps it
+    uint8_t gbaDataCount = 0;
+    bool gbaDataLoad = false, gbaDataWord = false;
+    uint32_t gbaDataFirst = 0;
+    uint32_t gbaPrefetchPc = 0;
+
+    // The wait states of code fetches in the region and mode the GBA CPU runs in, kept between jumps: sequential,
+    // what a nonsequential one adds, and the 16-bit ones the prefetch buffer works with; and an instruction's size
+    uint8_t gbaCode = 0, gbaCodeS = 0, gbaCodeNS = 0, gbaCodeS16 = 0, gbaCodeN2S16 = 0, gbaStep = 4;
+
     uint8_t ime = 0;
     uint64_t ie = 0, irf = 0;
     uint8_t postFlg = 0;
@@ -124,6 +139,14 @@ private:
     static const uint8_t bitCount[0x100];
 
     int runOpcode();
+    template <typename T> T dataRead(uint32_t address);
+    template <typename T> void dataWrite(uint32_t address, T value);
+    void gbaAccess(uint32_t address, uint8_t size, bool load) {
+        // Note a GBA data access, for gbaCycles to count its wait states
+        if (!gbaDataCount++) gbaDataFirst = address, gbaDataLoad = load, gbaDataWord = (size == 4);
+    }
+    int gbaCycles(int cycles, uint32_t pc);
+    int gbaStall(int wait, uint32_t pc);
     int arm7Cycles(int cycles, uint32_t pc) {
         // The ARM7 runs at half speed, so each cycle counts as two, except in its BIOS, whose bus has no wait states;
         // timed delays there, like the ones the DSi's software waits with while shutting down, take as long as on
