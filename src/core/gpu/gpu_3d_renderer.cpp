@@ -865,11 +865,23 @@ bool Gpu3DRenderer::textureBounds(_Polygon *polygon, int shift, int32_t bounds[4
         minT = std::min<int32_t>(minT, v[i].t);
         maxT = std::max<int32_t>(maxT, v[i].t);
     }
-    float step = 1 << shift;
-    float loS = minS - step * (std::min(dsdx, 0.0f) + std::min(dsdy, 0.0f));
-    float hiS = maxS - step * (std::max(dsdx, 0.0f) + std::max(dsdy, 0.0f));
-    float loT = minT - step * (std::min(dtdx, 0.0f) + std::min(dtdy, 0.0f));
-    float hiT = maxT - step * (std::max(dtdx, 0.0f) + std::max(dtdy, 0.0f));
+    // Vertices are truncated to whole pixels, so a polygon can come out up to a pixel shorter than the game placed it,
+    // with its coordinates changing faster across it; scrolling text whose Y lands just under a whole pixel, 31 rows
+    // high one frame in three instead of 32, would lose its last texel row to a copy of the one above (Bowser's Inside
+    // Story's credits). The change per pixel is taken as if the polygon were a pixel longer on each axis
+    int32_t minX = v[0].x, maxX = v[0].x, minY = v[0].y, maxY = v[0].y;
+    for (int i = 1; i < polygon->size; i++) {
+        minX = std::min<int32_t>(minX, v[i].x);
+        maxX = std::max<int32_t>(maxX, v[i].x);
+        minY = std::min<int32_t>(minY, v[i].y);
+        maxY = std::max<int32_t>(maxY, v[i].y);
+    }
+    float stepX = float(1 << shift) * (maxX - minX) / (maxX - minX + 1);
+    float stepY = float(1 << shift) * (maxY - minY) / (maxY - minY + 1);
+    float loS = minS - (stepX * std::min(dsdx, 0.0f) + stepY * std::min(dsdy, 0.0f));
+    float hiS = maxS - (stepX * std::max(dsdx, 0.0f) + stepY * std::max(dsdy, 0.0f));
+    float loT = minT - (stepX * std::min(dtdx, 0.0f) + stepY * std::min(dtdy, 0.0f));
+    float hiT = maxT - (stepX * std::max(dtdx, 0.0f) + stepY * std::max(dtdy, 0.0f));
     bounds[0] = int32_t(floorf(loS / 16));
     bounds[2] = int32_t(floorf(hiS / 16));
     bounds[1] = int32_t(floorf(loT / 16));
