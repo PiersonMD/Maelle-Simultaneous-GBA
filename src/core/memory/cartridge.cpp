@@ -736,6 +736,13 @@ void CartridgeNds::loadState(FILE *file, uint32_t version) {
     }
     halfKbGuess = false;
 
+    // A state only says where a read under way is in the ROM, as the core that saved it held the ROM: read from the file
+    // or kept in RAM, which can differ from this one, and with whatever section of it this core has loaded since. So
+    // that part of the ROM is loaded again before the read's next word, outside the file lock that loading holds
+    staleTransfer = 0;
+    for (int cpu = 0; cpu < 2; cpu++)
+        if (romCtrl[cpu] & BIT(31)) staleTransfer |= BIT(cpu);
+
     // Don't overwrite the save file right away; wait until it's modified
     saveDirty = false;
     saveStale = true;
@@ -1722,6 +1729,7 @@ void CartridgeNds::writeRomCtrl(bool cpu, uint32_t mask, uint32_t value) {
     wordCycles[cpu] = (romCtrl[cpu] & BIT(27)) ? (4 * 8) : (4 * 5);
 
     if (!transfer) return;
+    staleTransfer &= ~BIT(cpu);
 
     // Let a word from an earlier transfer finish on its own
     if (cpu == 0) flushWord();
@@ -1752,12 +1760,7 @@ void CartridgeNds::writeRomCtrl(bool cpu, uint32_t mask, uint32_t value) {
     if (rom && !(nandBase && nandCommand(command))) {
         if (command == 0x0000000000000000) { // Get header
             cmdMode = CMD_HEADER;
-
-            // Load the header from file if needed
-            if (romFile)
-                loadRomSection(0, blockSize[cpu]);
-            else
-                ensureLoaded(0, blockSize[cpu]);
+            loadTransfer(cpu);
         }
         else if (command == 0x9000000000000000 || (command >> 60) == 0x1 || command == 0xB800000000000000) { // Get chip ID
             cmdMode = CMD_CHIP;
@@ -1779,16 +1782,7 @@ void CartridgeNds::writeRomCtrl(bool cpu, uint32_t mask, uint32_t value) {
 
             // The DSi area's secure area is at its start, which like the ROM's starts 0x1000 bytes before it
             if (dsiKey[cpu]) romAddrReal[cpu] += dsiBase - 0x1000;
-
-            // Load the secure area block from file if needed
-            if (romFile) {
-                loadRomSection(romAddrReal[cpu], blockSize[cpu]);
-                romAddrVirt[cpu] = 0;
-            }
-            else {
-                ensureLoaded(romAddrReal[cpu], blockSize[cpu]);
-                romAddrVirt[cpu] = romAddrReal[cpu];
-            }
+            loadTransfer(cpu);
         }
         else if ((command >> 60) == 0xA) { // Enter main data mode
             // Disable KEY1 encryption
@@ -1803,23 +1797,7 @@ void CartridgeNds::writeRomCtrl(bool cpu, uint32_t mask, uint32_t value) {
             // read like the ROM's first 0x8000 (from melonDS)
             if (dsiCart && romAddrReal[cpu] >= dsiBase && (!dsiKey[cpu] || romAddrReal[cpu] < dsiBase + 0x3000))
                 romAddrReal[cpu] = 0x8000 + (romAddrReal[cpu] & 0x1FF);
-
-            // Load the ROM data from file if needed
-            if (romFile) {
-                if (romAddrReal[cpu] < 0x8000) {
-                    // Workaround for address redirection when loading from file
-                    loadRomSection(0, 0x8200 + blockSize[cpu]);
-                    romAddrVirt[cpu] = romAddrReal[cpu];
-                }
-                else {
-                    loadRomSection(romAddrReal[cpu], blockSize[cpu]);
-                    romAddrVirt[cpu] = 0;
-                }
-            }
-            else {
-                ensureLoaded(romAddrReal[cpu], blockSize[cpu]);
-                romAddrVirt[cpu] = romAddrReal[cpu];
-            }
+            loadTransfer(cpu);
         }
         else if (command != 0x9F00000000000000) { // Unknown (not dummy)
             LOG_CRIT("ROM transfer with unknown command: 0x%llX\n", command);
@@ -1850,6 +1828,39 @@ void CartridgeNds::writeRomCtrl(bool cpu, uint32_t mask, uint32_t value) {
         }
         scheduleWord(cpu, clocks * wordCycles[cpu] / 4);
         readCount[cpu] = 0;
+    }
+}
+
+void CartridgeNds::loadTransfer(bool cpu) {
+    // Have the part of the ROM a read command reads where its reads look for it: read from the file, the section is
+    // loaded into the ROM buffer, starting at its address in it for the secure area and data past the first 0x8000
+    // bytes, and kept in RAM, it's at its own address once loaded
+    switch (cmdMode) {
+    case CMD_HEADER:
+        if (romFile)
+            loadRomSection(0, blockSize[cpu]);
+        else
+            ensureLoaded(0, blockSize[cpu]);
+        return;
+
+    case CMD_SECURE: case CMD_DATA:
+        if (!romFile) {
+            ensureLoaded(romAddrReal[cpu], blockSize[cpu]);
+            romAddrVirt[cpu] = romAddrReal[cpu];
+        }
+        else if (cmdMode == CMD_DATA && romAddrReal[cpu] < 0x8000) {
+            // Workaround for address redirection when loading from file
+            loadRomSection(0, 0x8200 + blockSize[cpu]);
+            romAddrVirt[cpu] = romAddrReal[cpu];
+        }
+        else {
+            loadRomSection(romAddrReal[cpu], blockSize[cpu]);
+            romAddrVirt[cpu] = 0;
+        }
+        return;
+
+    default:
+        return;
     }
 }
 
@@ -1993,6 +2004,11 @@ uint32_t CartridgeNds::readRomDataIn(bool cpu) {
         return 0;
 
     nextWord(cpu);
+    if (staleTransfer & BIT(cpu)) {
+        // The rest of a read from before a state was loaded
+        staleTransfer &= ~BIT(cpu);
+        loadTransfer(cpu);
+    }
 
     // Return a value from the cart depending on the current command
     switch (cmdMode) {

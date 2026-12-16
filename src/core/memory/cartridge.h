@@ -240,6 +240,7 @@ private:
     uint8_t writeProtect = 0;
     uint32_t romCtrl[2] = {};
     uint64_t romCmdOut[2] = {};
+    uint8_t staleTransfer = 0; // CPUs reading from the ROM since before a state loaded, see loadState
 
     // NAND cards keep saves on the ROM chip, in a part that has to be selected 128KB at a time
     // A window of 0 selects the ROM, and a write address of 0 means nothing is being written
@@ -253,6 +254,7 @@ private:
     bool nandCommand(uint64_t command);
     void commitNand();
     void nextWord(bool cpu);
+    void loadTransfer(bool cpu);
 
     virtual bool loadRom();
     void loadNdsCode(bool arm7);
