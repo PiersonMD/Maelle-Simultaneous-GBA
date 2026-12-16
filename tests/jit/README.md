@@ -119,6 +119,10 @@ way is compared with the first. Options are:
   instead, such as a state from the console: those are big-endian, and every value is byte-swapped as it's read, by its
   type, with the field sizes of structures saved whole listed in `stateLayout`. The system files must be the ones the
   console has, since a state can stop a CPU inside the BIOS
+- `bestates=file:F,...` to save a state before each frame F to `file.F`, as the console writes them (big-endian, which the
+  Mac's build swaps them to), and `from=F` with `statefile=` to start at frame F from such a state, for the console's build
+  to carry on a run from there (`tests/pgo` runs stretches of games at once that way); `countfrom=F` makes a profiled build
+  (`tests/pgo/generate.sh`'s) count only from frame F
 - `melondump=file` with `state=`, in DS mode, to save the machine right after the state loads, for `tests/melonds` to carry
   on from in melonDS
 

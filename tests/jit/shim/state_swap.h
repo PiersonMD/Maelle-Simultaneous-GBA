@@ -1,10 +1,12 @@
-// Included ahead of every core file by game.sh, so the Mac can load save states from the big-endian Wii U: while
-// stateSwap is set, each value fread fills is byte-reversed by its type, which the pointer passed to fread gives
+// Included ahead of every core file by game.sh, so the Mac can load save states from the big-endian Wii U and write them
+// for it: while stateSwap is set, each value fread fills or fwrite writes is byte-reversed by its type, which the pointer
+// passed gives
 #pragma once
 #ifdef __cplusplus
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include <typeinfo>
 
@@ -85,5 +87,32 @@ template <typename P> inline size_t stateRead(P *ptr, size_t size, size_t count,
     return got;
 }
 
+template <typename P> inline size_t stateWrite(P *ptr, size_t size, size_t count, FILE *file) {
+    if constexpr (!std::is_void_v<P>) {
+        using T = std::remove_cv_t<P>;
+        if (stateSwap && sizeof(T) > 1) {
+            // A swapped copy, in elements of the pointer's type however the write counts them
+            size_t bytes = size * count;
+            if (bytes % sizeof(T)) {
+                fprintf(stderr, "state_swap.h: write of %zu bytes from %s (%zu bytes)\n", bytes, typeid(T).name(),
+                    sizeof(T));
+                exit(1);
+            }
+            T *copy = (T*)malloc(bytes ? bytes : 1);
+            memcpy((void*)copy, (const void*)ptr, bytes);
+            for (size_t i = 0; i < bytes / sizeof(T); i++) swapValue(copy[i]);
+            size_t put = fwrite((void*)copy, size, count, file);
+            free(copy);
+            return put;
+        }
+    }
+    else if (stateSwap && size > 1) {
+        fprintf(stderr, "state_swap.h: untyped write of %zu x %zu\n", size, count);
+        exit(1);
+    }
+    return fwrite((const void*)ptr, size, count, file);
+}
+
 #define fread(ptr, size, count, file) stateRead(ptr, size, count, file)
+#define fwrite(ptr, size, count, file) stateWrite(ptr, size, count, file)
 #endif

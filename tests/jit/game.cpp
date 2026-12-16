@@ -703,6 +703,7 @@ static void melonDump(Core *core, const char *path) {
 // at once share the files, and the harness can't lock them, so each takes a turn by creating the file PGO_LOCK names
 #include <fcntl.h>
 extern "C" void __gcov_dump();
+extern "C" void __gcov_reset();
 static void writeProfile() {
     int lock;
     while ((lock = open(PGO_LOCK, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0)
@@ -715,16 +716,18 @@ static void writeProfile() {
 int main(int argc, char **argv) {
     if (argc < 5) {
         printf("Usage: game <system files folder> <NDS or GBA ROM, or - for none> <interp|portable|native|clear|set> <frames> [fast] [dsi] [firmware] [press=N] "
-            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
+            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [bestates=path:N,...] [from=N] [countfrom=N] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
         return 2;
     }
     std::string files = argv[1], mode = argv[3];
     int frames = atoi(argv[4]), shots = 0, headphones = -1, lidClose = -1, lidOpen = -1, press = 0, startKey = 0, touch = 0, traceFrom = -1;
-    int stateSave = -1, stateLoad = -1, micTone = 0, micAmp = 8000, micFrom = 0, blowFrom = -1, blowTo = -1, frameskip = 0;
+    int stateSave = -1, stateLoad = -1, from = 0, countFrom = -1, micTone = 0, micAmp = 8000, micFrom = 0, blowFrom = -1, blowTo = -1, frameskip = 0;
     std::string micFile;
     bool fast = false, dsi = false, firmware = false, window = false, wifi = false, realtime = false, input = false;
     bool threads = false, worker3D = false, stress = false, audio = false, highRes = false;
     bool ring = false;
+    std::string beStates; // Where to write the big-endian states, and before which frames
+    std::vector<int> beFrames;
     std::string ppm, results, ramFile, wav, ringWav, sdImage, romtest, stateFile, keepRam, resetRam, melonFile;
     std::map<int, int> late; // Frames the console would take longer than a refresh over, and how many refreshes they take
     struct Dump { uint32_t address, size; std::string path; bool arm7 = true; };
@@ -775,6 +778,13 @@ int main(int argc, char **argv) {
             stateLoad = atoi(arg.c_str() + arg.find(':') + 1);
         }
         else if (arg.rfind("statefile=", 0) == 0) stateFile = arg.substr(10); // A state to load at state's load frame instead
+        else if (arg.rfind("bestates=", 0) == 0) { // States as the console writes them, path.N before each frame N given
+            size_t colon = arg.find(':');
+            beStates = arg.substr(9, colon - 9);
+            for (const char *c = arg.c_str() + colon; *c == ':' || *c == ',';) beFrames.push_back(strtol(c + 1, (char**)&c, 10));
+        }
+        else if (arg.rfind("from=", 0) == 0) stateLoad = from = atoi(arg.c_str() + 5); // Start at frame N, from statefile=
+        else if (arg.rfind("countfrom=", 0) == 0) countFrom = atoi(arg.c_str() + 10); // Profiled builds: count from frame N
         else if (arg.rfind("results=", 0) == 0) results = arg.substr(8);
         else if (arg.rfind("ram=", 0) == 0) ramFile = arg.substr(4);
         else if (arg.rfind("melondump=", 0) == 0) melonFile = arg.substr(10); // The machine for melonDS after loading a state
@@ -1031,7 +1041,7 @@ int main(int argc, char **argv) {
         }
     };
     auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < frames; i++) {
+    for (int i = from; i < frames; i++) {
         // Quitting from the menu bar ends the run early, and so does closing the window when it gives the input
         if (window && (windowState() == 2 || (input && windowState() == 1))) {
             frames = i;
@@ -1115,6 +1125,18 @@ int main(int argc, char **argv) {
             core->saveStates.setPath("test.state", core->gbaMode);
             printf("state saved at frame %d: %d\n", i, core->saveStates.saveState());
         }
+        if (std::find(beFrames.begin(), beFrames.end(), i) != beFrames.end()) {
+            // Swapped on the Mac, see shim/state_swap.h; the guest, big-endian already, writes them as they are
+            core->saveStates.setPath(beStates + "." + std::to_string(i), core->gbaMode);
+            stateSwap = true;
+            bool saved = core->saveStates.saveState();
+            stateSwap = false;
+            if (!saved) fatal("couldn't write the state before frame %d", i);
+        }
+#ifdef PGO_GEN
+        // Leaves out what came before, such as loading a state and compiling the game's code again
+        if (i == countFrom) __gcov_reset();
+#endif
         if (i == stateLoad) {
             // A state from the Wii U has its version big-endian, and its values get swapped as they're read
             if (!stateFile.empty()) {
