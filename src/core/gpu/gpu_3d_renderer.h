@@ -68,6 +68,7 @@ public:
     uint32_t *getLine(int line);
     uint32_t *getNativeLine(int line, int &step);
     bool hasFrame() { return (hardwareFrame && hardwareBuffer) || framebuffer[0]; }
+    size_t softwareMemory() const { return softwareBytes; } // What the software renderer's buffers take, once made
 
     uint16_t readDisp3DCnt() { return disp3DCnt | (ramOverflow.load() << 13); }
     void setRamOverflow() { ramOverflow.store(1); }
@@ -148,6 +149,7 @@ private:
     }
     // Allocate the software layers once on first use, large enough for every scale.
     uint32_t *softwareBuffers = nullptr;
+    size_t softwareBytes = 0;
     uint32_t *framebuffer[2] = {};
     int32_t *depthBuffer[2] = {};
     uint32_t *attribBuffer[2] = {};

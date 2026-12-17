@@ -104,6 +104,14 @@ static void freeFramebuffer(uint32_t *buffer) {
     free(buffer);
 }
 
+size_t Gpu::pooledFrameBytes(int &count) {
+    std::lock_guard<std::mutex> guard(poolMutex);
+    size_t bytes = 0;
+    for (int i = 0; i < poolCount; i++) bytes += malloc_usable_size(pool[i]);
+    count = poolCount;
+    return bytes;
+}
+
 Gpu::Gpu(Core *core): core(core) {
     // Mark the thread as not drawing to start
     ready.store(false);

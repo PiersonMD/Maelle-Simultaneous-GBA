@@ -29,3 +29,10 @@ bool freeTopRom(void *rom);
 
 // The memory malloc can still give out: what's free inside its memory, and between it and the lowest ROM
 size_t freeHeapBytes();
+
+// How the heap is split, for the About screen: its size, what malloc has taken from it and has in use, the ROMs kept at
+// its top, and the biggest ROM that fits now without freeing anything
+struct RomHeapInfo {
+    size_t heap = 0, mallocTaken = 0, mallocUsed = 0, roms = 0, romCount = 0, roomForRom = 0;
+};
+RomHeapInfo romHeapInfo();

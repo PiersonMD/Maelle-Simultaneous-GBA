@@ -448,7 +448,32 @@ private:
 public:
     void dropTextures();
     const GX2Texture &colorLayout(int scale) const { return views[scale - 2].colorTexture; }
+    Gpu3DMemory memory();
 };
+
+Gpu3DMemory Gpu3DWiiU::memory() {
+    // Add up what's already known about each allocation, once the last frame is done with the textures
+    while (busy.load()) std::this_thread::yield();
+    Gpu3DMemory info;
+    const RenderTargets &view = views[2];
+    for (const GX2Surface *surface : { &view.colorBuffer.surface, &view.attribBuffer.surface, &view.attribCompact.surface,
+            &view.packedBuffer.surface, &view.nativeBuffer.surface, &view.depthBuffer.surface })
+        info.targets += surface->imageSize;
+    if (msaaState == 1) {
+        for (const GX2Surface *surface : { &view.msaaColor.surface, &view.msaaAttribs.surface, &view.msaaDepth.surface,
+                &view.resolved })
+            info.multisample += surface->imageSize;
+        info.multisample += view.msaaColor.aaSize;
+    }
+    for (auto &entry : textures) {
+        if (!entry.second.texture) continue;
+        info.textures += entry.second.texture->surface.imageSize;
+        info.textureCount++;
+    }
+    info.pooled = poolBytes;
+    info.poolLimit = poolLimit;
+    return info;
+}
 
 bool Gpu3DWiiU::init() {
     // Load the shaders, which share one vertex shader and its layout
@@ -3487,6 +3512,10 @@ GX2Texture *createTiled3DTexture(uint32_t *data, int scale) {
     auto *texture = new GX2Texture(gpu3DWiiU->colorLayout(scale));
     texture->surface.image = data;
     return texture;
+}
+
+Gpu3DMemory gpu3DMemory() {
+    return gpu3DWiiU ? gpu3DWiiU->memory() : Gpu3DMemory();
 }
 
 void dropGpu3DTextures() {

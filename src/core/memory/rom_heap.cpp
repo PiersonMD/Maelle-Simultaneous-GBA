@@ -125,4 +125,29 @@ size_t freeHeapBytes() {
     return above + mallinfo().fordblks;
 }
 
+RomHeapInfo romHeapInfo() {
+    // Read under malloc's lock, the same gaps allocTopRom searches; mallinfo walks malloc's free blocks, so this is only
+    // for a menu
+    RomHeapInfo info;
+    __malloc_lock(_REENT);
+    info.heap = heapSize;
+    info.mallocTaken = heapBreak;
+    uint32_t end = heapSize;
+    TopRom sorted[8];
+    std::copy(topRoms, topRoms + topRomCount, sorted);
+    std::sort(sorted, sorted + topRomCount, [](const TopRom &a, const TopRom &b) { return a.offset > b.offset; });
+    for (int i = 0; i <= topRomCount; i++) {
+        uint32_t low = (i < topRomCount) ? (sorted[i].offset + sorted[i].size) : heapBreak;
+        if (end > low) info.roomForRom = std::max<size_t>(info.roomForRom, end - low);
+        if (i < topRomCount) {
+            info.roms += sorted[i].size;
+            end = sorted[i].offset;
+        }
+    }
+    info.romCount = topRomCount;
+    __malloc_unlock(_REENT);
+    info.mallocUsed = mallinfo().uordblks;
+    return info;
+}
+
 #endif // __WIIU__

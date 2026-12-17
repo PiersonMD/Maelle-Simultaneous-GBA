@@ -77,6 +77,7 @@ public:
     static uint32_t *nativeImage(uint32_t *frame) { return frame + maxHiResPixels; }
     uint32_t *newHiRes3D();
     static void freeHiRes3D(uint32_t *buffer);
+    static size_t pooledFrameBytes(int &count); // Freed framebuffers kept for reuse, for the About screen
     static uint32_t *shareHiRes3D(uint32_t *buffer);
     static uint32_t rgb5ToRgb8(uint32_t color);
     static uint32_t rgb6ToRgb8(uint32_t color);

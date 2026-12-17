@@ -688,6 +688,17 @@ static bool initCompose() {
     return true;
 }
 
+size_t ConsoleUI::screenTargetBytes() {
+    // The 4x targets hold the memory the smaller views share, plus the GBA screen's own
+    size_t bytes = 0;
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++)
+            bytes += composeTargets[3][i][j].surface.imageSize;
+        bytes += gbaTargets[i].surface.imageSize;
+    }
+    return bytes;
+}
+
 void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResScreens, int hiResShift, bool packed, bool high,
         void *hiResCapture, int hiResCaptureShift, void *captureSource) {
     // Build both screens into the next targets, at the selected scale if high, putting the high-res 3D over the screen it's

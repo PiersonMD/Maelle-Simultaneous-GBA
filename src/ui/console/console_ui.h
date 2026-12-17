@@ -292,6 +292,8 @@ private:
     static bool hotkeyPressed(int input, uint32_t pressed, uint32_t held);
     static void settingsMenu();
     static void aboutMenu();
+    static void memoryMenu();
+    static size_t screenTargetBytes();
     static void syncMenu();
     static void manualMenu();
     static void manualPage(const std::string &target);

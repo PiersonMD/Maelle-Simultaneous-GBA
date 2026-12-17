@@ -52,6 +52,7 @@ bool Gpu3DRenderer::allocBuffers() {
     constexpr size_t pixels = 256 * 192 * 4 * 4, layer = pixels + 128;
     softwareBuffers = new (std::nothrow) uint32_t[6 * layer + pixels / 4]();
     if (!softwareBuffers) return false;
+    softwareBytes = (6 * layer + pixels / 4) * sizeof(uint32_t);
     for (int i = 0; i < 2; i++) {
         framebuffer[i] = softwareBuffers + i * layer;
         depthBuffer[i] = reinterpret_cast<int32_t*>(softwareBuffers + (2 + i) * layer);

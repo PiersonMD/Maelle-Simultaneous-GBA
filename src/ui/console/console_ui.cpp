@@ -58,6 +58,7 @@ static OSThread *emuThread = nullptr;
 #include "../../core/rom_test.h"
 #endif
 #include "gpu3d_wiiu.h"
+#include "../../core/memory/rom_heap.h"
 
 #ifdef PROFILE_SAMPLER
 #include "sampler.h"
@@ -2898,6 +2899,7 @@ void ConsoleUI::aboutMenu() {
         MenuItem("Manual", manualVersion),
         MenuItem("Based on", "NooDS by Hydr8gon"),
         MenuItem("License", "GNU GPL v3 or later"),
+        MenuItem("Memory Use"),
         MenuItem("Authors", true),
         MenuItem("michyprima", "Maelle"),
         MenuItem("Hydr8gon", "NooDS"),
@@ -2930,7 +2932,44 @@ void ConsoleUI::aboutMenu() {
     // Leave the gap and the dedication at the end without lines under them
     items[items.size() - 2].separator = items.back().separator = false;
     int index = 0;
-    while (!(menu("About", items, index, "", "", "") & defaultKeys[INPUT_B]));
+    while (true) {
+        uint32_t pressed = menu("About", items, index, "", "", "");
+        if (pressed & defaultKeys[INPUT_B]) return;
+        if ((pressed & defaultKeys[INPUT_A]) && items[index].name == "Memory Use") memoryMenu();
+    }
+}
+
+void ConsoleUI::memoryMenu() {
+    // Show where the memory went, from counts that are already kept, read once when the screen opens; the heap is the
+    // one malloc grows up from the bottom of and ROMs kept in RAM fill from the top
+    auto mb = [](size_t bytes) {
+        char text[32];
+        snprintf(text, sizeof(text), "%.1f MB", bytes / (1024.0 * 1024.0));
+        return std::string(text);
+    };
+    RomHeapInfo heap = romHeapInfo();
+    Gpu3DMemory gpu = gpu3DMemory();
+    int frames = 0;
+    size_t frameBytes = Gpu::pooledFrameBytes(frames);
+    std::vector<MenuItem> items = {
+        MenuItem("Heap", true),
+        MenuItem("Size", mb(heap.heap)),
+        MenuItem("Used by Maelle", mb(heap.mallocUsed) + " of " + mb(heap.mallocTaken) + " taken"),
+        MenuItem("ROMs Kept in RAM", heap.romCount ? mb(heap.roms) + " (" + std::to_string(heap.romCount) + ")" : "None"),
+        MenuItem("Room for a ROM", mb(heap.roomForRom)),
+        MenuItem("GPU 3D", true),
+        MenuItem("Render Targets", mb(gpu.targets)),
+        MenuItem("Multisample Targets", gpu.multisample ? mb(gpu.multisample) : "Not made yet"),
+        MenuItem("Textures", mb(gpu.textures) + " (" + std::to_string(gpu.textureCount) + ")"),
+        MenuItem("Texture Pool", gpu.poolLimit ? mb(gpu.pooled) + " of " + mb(gpu.poolLimit) : "Not sized yet"),
+        MenuItem("Screens", true),
+        MenuItem("Screen Targets", mb(screenTargetBytes())),
+        MenuItem("Frames Kept for Reuse", mb(frameBytes) + " (" + std::to_string(frames) + ")"),
+        MenuItem("Software 3D Buffers", !core ? "No game running" :
+            core->gpu3DRenderer.softwareMemory() ? mb(core->gpu3DRenderer.softwareMemory()) : "Not used")
+    };
+    int index = 0;
+    while (!(menu("Memory Use", items, index, "", "", "") & defaultKeys[INPUT_B]));
 }
 
 static const char *stateWarning = "Saving and "
