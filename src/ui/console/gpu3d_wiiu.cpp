@@ -1382,12 +1382,14 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool depthOnly = fastSplit && trackClear && depthEligible;
     // Full alpha passes every DS reference except 31.
     bool opaquePass = tiled && alphaMin < 1.0f;
+    bool marksDirty = false;
     bool alphaDisabled = false;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
     GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
     auto setupPass = [&](int pass) {
         bound.valid = false;
         alphaDisabled = false;
+        marksDirty = trackClear;
         GX2ColorBuffer &target = pass ? frameColor : view.msaaColor;
         GX2ColorBuffer &attribTarget = depthOnly ? view.crackDepth : pass ? attribTarget1 : view.msaaAttribs;
         GX2DepthBuffer &depthTarget = pass ? view.depthBuffer : view.msaaDepth;
@@ -1563,6 +1565,24 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // Whether polygons with the equal depth test changed the marks since the current group of masks made them
     bool marksLost = false;
 
+    // After clearing bit 7, only the mask geometry can set it until an
+    // equal-depth or unblended draw borrows the bit. Shadows only remove marks.
+    // With color and depth writes off and the depth test set to ALWAYS, replay
+    // short groups to erase their marks without touching the rest of the screen.
+    auto eraseMasks = [&]() {
+        if (!tiled || trackClear || marksLost || masksFirst >= masksEnd || masksEnd - masksFirst > 4)
+            return false;
+        uint32_t total = 0;
+        for (size_t i = masksFirst; i < masksEnd; ++i) {
+            const GpuDraw &mask = draws[i];
+            total += mask.count;
+            if (mask.shadow != 1 || mask.rows || mask.lines || mask.quads || total > 192) return false;
+        }
+        for (size_t i = masksFirst; i < masksEnd; ++i)
+            drawDraw(draws[i], HB_GPU_DRAW_MASK_CLEAR_US);
+        return true;
+    };
+
     // Clear the stencil's top bit over the whole screen
     auto clearAllMarks = [&]() {
         WHBGfxShaderGroup &group = groups[0];
@@ -1628,6 +1648,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAlphaTest(!opaque, GX2_COMPARE_FUNC_GREATER, alphaMin);
             alphaDisabled = opaque;
         }
+
+        // The pass clear already reset bit 7 unless a previous draw used it.
+        bool needReset = !tiled || marksDirty;
+        marksDirty |= draw.shadow || equalMarks || (clearUnblended && draw.translucent);
 
         // Most draws take the plain path below, and in scenes of many small textured polygons, like Bowser's Inside
         // Story's sprites drawn with 3D, a run of them often differs only in texture, so only the state that differs
@@ -1732,17 +1756,20 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // were hidden, which is where shadows are drawn
         if (draw.shadow == 1) {
             if (draw.clearMask) {
-                // Clear the marks over the whole screen at the start of a group of masks
-                GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
-                    GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
-                    GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
-                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-                GX2SetStencilMask(0x80, 0x80, 0, 0x80, 0x80, 0);
-                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-                GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                    NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-                HB_DRAW_LAP(HB_GPU_DRAW_MASK_CLEAR_US, 6);
+                if (needReset) {
+                    GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
+                        GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
+                        GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                        GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                    GX2SetStencilMask(0x80, 0x80, 0, 0x80, 0x80, 0);
+                    GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                    GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                        NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+                    if (!eraseMasks()) {
+                        GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+                        HB_DRAW_LAP(HB_GPU_DRAW_MASK_CLEAR_US, 6);
+                    }
+                }
                 masksFirst = &draw - draws.data();
                 lastShadowId = -1;
                 marksLost = false;
@@ -2814,9 +2841,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // 00 on solid and 01 on translucent pixels. Once the last polygon has
             // drawn, 11 uniquely marks an edge without a full-screen reset.
             uint8_t markMask = depthOnly ? 0xC0 : 0x80;
-            if (!depthOnly && (trackClear || std::any_of(draws.begin(), draws.end(), [&](const GpuDraw &d) {
-                    return d.shadow || d.depthEqual || (clearUnblended && d.translucent);
-                })))
+            if (!depthOnly && marksDirty && !eraseMasks())
                 GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
             GX2SetStencilMask(markMask, markMask, markMask, markMask, markMask, markMask);
             // Only edges in front of what was drawn mark pixels: a crack shows what's behind the polygons around it,
