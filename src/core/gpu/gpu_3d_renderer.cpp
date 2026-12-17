@@ -61,9 +61,6 @@ void Gpu3DRenderer::finishHardwareFrame() {
     if (!hardwareFrame) return;
     SpinWait spin;
     while (ready[hardwareLines - 1].load() < 3) spin.pause();
-
-    // The copy for the frontend can finish after the last scanline
-    while (hardwareCopyState.load() == 1) spin.pause();
 }
 
 void Gpu3DRenderer::finishSoftwareFrame() {
@@ -98,7 +95,7 @@ void Gpu3DRenderer::changeScale(int newScale) {
     scale = newScale;
     stride = 256 * std::max(2, scale);
     hardwareFrame = false;
-    hardwareBuffer = hardwareNative = hardwareCopy = lastCopy = nullptr;
+    hardwareBuffer = hardwareNative = hardwareTarget = nullptr;
     softwareBuffers = nullptr;
     activeThreads = 0;
     for (auto &row : ready) row.store(3);
@@ -115,8 +112,7 @@ void Gpu3DRenderer::releaseBuffers() {
     }
     threads.clear();
     delete[] softwareBuffers;
-    core->gpu.freeHiRes3D(hardwareCopy);
-    core->gpu.freeHiRes3D(lastCopy);
+    core->gpu.freeHiRes3D(hardwareTarget);
 }
 
 void Gpu3DRenderer::forgetHardwareRows(int first, int count) {
@@ -127,28 +123,12 @@ void Gpu3DRenderer::forgetHardwareRows(int first, int count) {
         DCInvalidateRange(&hardwareBuffer[first * stride], count * stride * sizeof(uint32_t));
 }
 
-uint32_t *Gpu3DRenderer::takeHardwareCopy() {
-    // Hand over the high-res frame the hardware renderer copied, if it did, so the frontend can use it as it is
-    // A copy that's still being made is waited for, since the last one would show the previous frame
+uint32_t *Gpu3DRenderer::shareHardwareFrame() {
+    // The renderer retains a reference for scanline reads and frames without a new 3D draw.
+    // If the target didn't fit the host layout, getFrame needs a separate packed copy.
     if (!hardwareFrame) return nullptr;
-    SpinWait spin;
-    int state;
-    while ((state = hardwareCopyState.load()) == 1) spin.pause();
-    if (state != 2) return nullptr;
-    uint32_t *copy = hardwareCopy;
-    hardwareCopy = nullptr;
-    hardwareCopyState.store(0);
-
-    // Keep holding it, in case the next frames don't draw 3D again
-    core->gpu.freeHiRes3D(lastCopy);
-    lastCopy = core->gpu.shareHiRes3D(copy);
-    return copy;
-}
-
-uint32_t *Gpu3DRenderer::reuseHardwareCopy() {
-    // Hand over the last high-res frame again if no frame has been drawn since, which saves reading the hardware
-    // renderer's output back
-    return hardwareFrame ? core->gpu.shareHiRes3D(lastCopy) : nullptr;
+    finishHardwareFrame();
+    return hardwareBuffer == hardwareTarget ? core->gpu.shareHiRes3D(hardwareTarget) : nullptr;
 }
 
 void Gpu3DRenderer::saveState(FILE *file) {
@@ -453,10 +433,6 @@ void Gpu3DRenderer::drawScanline(int line) {
         }
 #endif
 
-        // Stop holding the last high-res frame, since a new one is being drawn
-        core->gpu.freeHiRes3D(lastCopy);
-        lastCopy = nullptr;
-
         // Clean up any existing threads
         EP_START(join);
         for (size_t i = 0; i < threads.size(); i++) {
@@ -470,6 +446,8 @@ void Gpu3DRenderer::drawScanline(int line) {
         HB_TIMER(hbWait);
         finishHardwareFrame();
         HB_ADD_US(HB_EMU_3D_WAIT_US, hbWait);
+        core->gpu.freeHiRes3D(hardwareTarget);
+        hardwareTarget = nullptr;
         hardwareFrame = hardwareNext;
         if (hardwareFrame) {
             activeThreads = 0;
@@ -477,10 +455,8 @@ void Gpu3DRenderer::drawScanline(int line) {
             for (int i = 0; i < hardwareLines; i++)
                 ready[i].store(0);
 
-            // Give it somewhere to copy high-res frames for the frontend, so they don't have to be copied here
-            hardwareCopyState.store(0);
-            if (scale > 1 && !hardwareCopy)
-                hardwareCopy = core->gpu.newHiRes3D();
+            // The UI and display captures may still hold the previous target.
+            if (scale > 1) hardwareTarget = core->gpu.newHiRes3D();
             hardwareReading.store(true);
             hardware->render(this);
             EP_ADD(EP_JOIN3D, join);

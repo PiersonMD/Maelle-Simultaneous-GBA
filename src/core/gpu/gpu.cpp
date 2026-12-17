@@ -832,14 +832,12 @@ void Gpu::scanline355() {
                 }
             }
 
-            // Copy the upscaled 3D output to a new buffer if enabled
+            // Queue the upscaled 3D output if enabled
             if (core->gpu3DRenderer.getScale() > 1 && (core->gpu2D[0].readDispCnt() & BIT(3))) {
-                // Use the copy a hardware renderer made if there is one, since reading its output is slow
                 HB_TIMER(hbHiRes);
                 EP_START(hiRes);
-                // If the 3D frame wasn't drawn again, it's the same as the last one, so that can be shown again
-                if (!(buffers.hiRes3D = core->gpu3DRenderer.takeHardwareCopy()) &&
-                        !(buffers.hiRes3D = core->gpu3DRenderer.reuseHardwareCopy())) {
+                // Share the GPU's packed output, copying only for software or an incompatible surface.
+                if (!(buffers.hiRes3D = core->gpu3DRenderer.shareHardwareFrame())) {
                     int scale = core->gpu3DRenderer.getScale();
                     buffers.hiRes3D = newHiRes3D();
                     uint32_t *frame = core->gpu3DRenderer.getLine(0);

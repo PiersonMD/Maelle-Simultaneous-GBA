@@ -95,13 +95,10 @@ public:
     uint32_t *hardwareLine(int line) { return allocBuffers() ? &framebuffer[0][line * stride] : nullptr; }
     void setHardwareBuffer(uint32_t *buffer) { hardwareBuffer = buffer; }
     void setHardwareNative(uint32_t *buffer) { hardwareNative = buffer; }
-    uint32_t *getHardwareCopy() { return hardwareCopy; }
-    void hardwareCopyStarted() { hardwareCopyState.store(1); }
-    void hardwareCopyDone() { hardwareCopyState.store(2); }
+    uint32_t *getHardwareTarget() { return hardwareTarget; }
     void hardwareReadsDone() { hardwareReading.store(false); }
     void finishSoftwareFrame();
-    uint32_t *takeHardwareCopy();
-    uint32_t *reuseHardwareCopy();
+    uint32_t *shareHardwareFrame();
     void forgetHardwareRows(int first, int count);
 #ifdef FRAME_CAPTURE
     uint32_t captureId = 0; // The current 3D frame's ID for frame capture
@@ -135,10 +132,8 @@ private:
     int hardwareLines = 192; // How many scanlines the hardware frame has, including scaled rows
     uint32_t *hardwareBuffer = nullptr; // Where a hardware renderer leaves its frames instead, with rows stride pixels apart
     uint32_t *hardwareNative = nullptr; // Where it also leaves high-res frames at the DS's resolution, with lines 256 apart
-    uint32_t *hardwareCopy = nullptr; // Where a hardware renderer also copies high-res frames for the frontend
-    std::atomic<int> hardwareCopyState{0}; // Whether the current frame is being copied there (1) or was (2)
+    uint32_t *hardwareTarget = nullptr; // Pooled output held until the next render, shared with the UI
     std::atomic<bool> hardwareReading{false}; // Whether the hardware renderer is still reading VRAM for the current frame
-    uint32_t *lastCopy = nullptr; // The last copy handed over, held while no frame has been drawn since, to hand it again
 
     // Get where a finished scanline is, which can be in the hardware renderer's own buffer
     uint32_t *lineData(int line) {
