@@ -1980,12 +1980,63 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     const bool streamRows = Settings::gpuOverlap && tiled && dsAntiAlias && gpuEdges &&
         !compact && !msaa && !bitmap && !fog && polygonCount > 0;
 
+    // Restrict changes to ordinary, depth-writing solids within the current
+    // submission. The draw list itself stays in DS order for masks and edges.
+    auto submitRange = [&](size_t first, size_t end) {
+        // A W-buffer reverses the depth comparison. Keep its original order.
+        const bool orderMSAA = tiled && msaa && gpuEdges && !bitmap && !fog;
+        if (wBuffer || (!streamRows && !orderMSAA)) {
+            for (size_t i = first; i < end; ++i) submitDraw(draws[i]);
+            return;
+        }
+        // Submit nearer surfaces first so the depth test can reject hidden pixels.
+        // Bound the insertion sort cost even for a long run of solid polygons.
+        struct Item { size_t index; float low, high; };
+        constexpr size_t capacity = 64;
+        Item queue[capacity];
+        size_t used = 0;
+        auto drain = [&]() {
+            for (size_t j = 0; j < used; ++j) submitDraw(draws[queue[j].index]);
+            used = 0;
+        };
+        for (size_t i = first; i < end; ++i) {
+            const GpuDraw &d = draws[i];
+            if (!d.solid || d.translucent || !d.depthWrite || d.depthEqual ||
+                    d.shadow || d.clearMask || d.split || d.rows || d.quads || d.lines || !d.count) {
+                drain();
+                submitDraw(draws[i]);
+                continue;
+            }
+            if (used == capacity) drain();
+            Item item = {i, 1.0f, 0.0f};
+            for (uint32_t j = d.first; j < d.first + d.count; ++j) {
+                const float *p = vertices[j].pos;
+                if (!(p[3] > 0 && p[2] >= 0 && p[2] <= p[3])) {
+                    item.low = 0;
+                    item.high = 1;
+                    break;
+                }
+                float z = p[2] / p[3];
+                item.low = std::min(item.low, z);
+                item.high = std::max(item.high, z);
+            }
+            // Keep overlapping and equal-depth draws in submission order.
+            // Also leave a 512-unit guard in DS Z for rasterization rounding.
+            size_t pos = used++;
+            while (pos && item.high + 512.0f / 16777216.0f < queue[pos - 1].low) {
+                queue[pos] = queue[pos - 1];
+                --pos;
+            }
+            queue[pos] = item;
+        }
+        drain();
+    };
     auto sendBuilt = [&]() {
         // GX2 may have been used by others since the last draws were sent
         bound.valid = false;
         showBuilt();
-        for (; sentDraws < draws.size(); sentDraws++)
-            submitDraw(draws[sentDraws]);
+        submitRange(sentDraws, draws.size());
+        sentDraws = draws.size();
     };
     auto sendChunk = [&]() {
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
@@ -2823,8 +2874,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     marksLost = false;
                     while (end && !draws[end - 1].depthWrite && !draws[end - 1].split) --end;
                 }
-                for (size_t i = 0; i < end; ++i)
-                    submitDraw(draws[i]);
+                submitRange(0, end);
 
                 // Resolve directly into the pooled tiled surface when available.
                 if (pass == 0) {
