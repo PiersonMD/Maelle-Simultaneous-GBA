@@ -83,6 +83,7 @@ public:
         }
     }
 
+    void changeScale3D(int scale);
     void invalidate3D() { dirty3D |= BIT(0); }
     bool marksCapture() { return capture.mark; }
 
@@ -192,6 +193,7 @@ private:
     bool fastEntry(int engine);
     bool captureLine(uint32_t cnt, int line, const uint32_t *rawLine, bool directOnly);
     void markHiResCapture(Buffers &buffers, bool mixed, bool swapped);
+    void discardFrames();
     void dropCapture();
     void noteCapture(uint32_t cnt, int line, int width, const uint8_t *dst);
     bool usesFifo();

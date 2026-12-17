@@ -679,15 +679,49 @@ static bool initCompose() {
     return true;
 }
 
+bool ConsoleUI::resizeScreens(int scale) {
+    int width = 256 * std::max(2, scale), height = 192 * std::max(2, scale);
+    bool resize = composeTargets[0][0].surface.width != unsigned(width);
+    GX2ColorBuffer targets[2][2] = {};
+    GX2Texture textures[2][2] = {};
+    bool ok = true;
+    if (resize) {
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++)
+                ok = ok && initTarget(targets[i][j], textures[i][j], width, height);
+    }
+    // The renderer waits for its last job before replacing any surfaces. Keep the
+    // current screen targets too until both allocations have succeeded.
+    if (!ok || !resizeGpu3D(scale)) {
+        for (auto &screen : targets)
+            for (auto &target : screen)
+                if (target.surface.image) MEMFreeToDefaultHeap(target.surface.image);
+        return false;
+    }
+    GX2DrawDone();
+    composed[0] = composed[1] = composedLast[0] = composedLast[1] = nullptr;
+    if (resize) {
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < 2; j++) {
+                MEMFreeToDefaultHeap(composeTargets[i][j].surface.image);
+                composeTargets[i][j] = targets[i][j];
+                composeTextures[i][j] = textures[i][j];
+            }
+        }
+    }
+    return true;
+}
+
 void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResScreens, int hiResShift, bool packed, bool high,
         void *hiResCapture, int hiResCaptureShift, void *captureSource) {
-    // Build both screens into the next targets, at twice the size if high, putting the high-res 3D over the screen it's
+    // Build both screens into the next targets, at the selected scale if high, putting the high-res 3D over the screen it's
     // on, read moved across by a scrolled 3D layer's shift, and the high-res 3D of a capture over the other screen's
     // pixels that show it where its source had 3D, then set the TV's state up again for drawing; packed screens are
     // the core's frames as they are, which the shader converts, and a packed screen showing a capture has a shader of
     // its own, so the other screens don't pay for telling its pixels apart
     WHBGfxShaderGroup &shaders = packed ? packedGroup : screenGroup;
-    int width = high ? 512 : 256, height = high ? 384 : 192;
+    int scale = high ? core->gpu3DRenderer.getScale() : 1;
+    int width = 256 * scale, height = 192 * scale;
     composeCurrent ^= 1;
     composedHigh = high;
     GX2SetContextState(composeState);
@@ -766,9 +800,10 @@ void ConsoleUI::composeGbaScreen(void *gba, bool packed) {
 
 void *ConsoleUI::createHiResTexture(uint32_t *data, bool flush) {
     // Wrap a high-res 3D frame from the core in a texture, using it in place; it has the 2D engine's packed 3D pixels,
-    // 512 pixels to a line, which the screen shader unpacks; flush is false for a frame that was already flushed
+    // which the screen shader unpacks; flush is false for a frame that was already flushed
     if (!data) return blankHiRes;
-    void *texture = createPackedTexture(data, 512, 384, flush);
+    int scale = core->gpu3DRenderer.getScale();
+    void *texture = createPackedTexture(data, 256 * scale, 192 * scale, flush);
     return texture ? texture : blankHiRes;
 }
 

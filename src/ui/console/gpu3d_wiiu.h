@@ -37,3 +37,5 @@ void initGpu3D();
 
 // Frees the textures the GPU 3D renderer keeps, once a game's core is gone
 void dropGpu3DTextures();
+
+bool resizeGpu3D(int scale);

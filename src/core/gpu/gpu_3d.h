@@ -181,6 +181,7 @@ public:
     void runCommands();
     void swapBuffers();
     void finishSwap();
+    void rescaleVertices(int oldScale, int newScale);
     bool shouldSwap() { return state == GX_HALTED; }
 
     uint32_t readGxStat();

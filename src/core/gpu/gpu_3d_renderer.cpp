@@ -31,26 +31,29 @@
 #include "../frame_capture.h"
 #include "../file_lock.h"
 
-Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core) {
+Gpu3DRenderer::Gpu3DRenderer(Core *core): core(core), scale(Settings::scale3D()), stride(256 * std::max(2, scale)) {
     // Mark the scanlines as ready to start
     // This is mainly in case 3D is requested before the threads have a chance to start
-    for (int i = 0; i < 192 * 2; i++)
+    for (int i = 0; i < 192 * 4; i++)
         ready[i].store(3);
 }
 
 Gpu3DHardware *Gpu3DRenderer::hardware = nullptr;
-uint32_t Gpu3DRenderer::blankLine[256 * 2] = {};
+uint32_t Gpu3DRenderer::blankLine[256 * 4] = {};
 
 bool Gpu3DRenderer::allocBuffers() {
     // Allocate the software renderer's buffers the first time they're needed, cleared
     if (softwareBuffers) return true;
-    SoftwareBuffers *buffers = new (std::nothrow) SoftwareBuffers();
-    if (!buffers) return false;
-    framebuffer = buffers->framebuffer;
-    depthBuffer = buffers->depthBuffer;
-    attribBuffer = buffers->attribBuffer;
-    stencilBuffer = buffers->stencilBuffer;
-    softwareBuffers = buffers;
+    // Pad each layer by 512 bytes so matching pixels don't all compete for the same cache set.
+    size_t pixels = stride * 192 * scale, layer = pixels + 128;
+    softwareBuffers = new (std::nothrow) uint32_t[6 * layer + pixels / 4]();
+    if (!softwareBuffers) return false;
+    for (int i = 0; i < 2; i++) {
+        framebuffer[i] = softwareBuffers + i * layer;
+        depthBuffer[i] = reinterpret_cast<int32_t*>(softwareBuffers + (2 + i) * layer);
+        attribBuffer[i] = softwareBuffers + (4 + i) * layer;
+    }
+    stencilBuffer = reinterpret_cast<uint8_t*>(softwareBuffers + 6 * layer);
     return true;
 }
 
@@ -68,7 +71,7 @@ void Gpu3DRenderer::finishSoftwareFrame() {
     // with fast 2D, nothing else waits for them before the buffers are swapped at V-blank
     if (hardwareFrame || !activeThreads) return;
     SpinWait spin;
-    for (int i = 0; i < (192 << resShift); i++)
+    for (int i = 0; i < (192 * scale); i++)
         while (ready[i].load() < 3) spin.pause();
 }
 
@@ -81,11 +84,27 @@ void Gpu3DRenderer::finishTextureReads() {
         return;
     }
     if (!activeThreads) return;
-    for (int i = 0; i < (192 << resShift); i++)
+    for (int i = 0; i < (192 * scale); i++)
         while (ready[i].load() < 3) spin.pause();
 }
 
 Gpu3DRenderer::~Gpu3DRenderer() {
+    releaseBuffers();
+}
+
+void Gpu3DRenderer::changeScale(int newScale) {
+    releaseBuffers();
+    core->gpu3D.rescaleVertices(scale, newScale);
+    scale = newScale;
+    stride = 256 * std::max(2, scale);
+    hardwareFrame = false;
+    hardwareBuffer = hardwareNative = hardwareCopy = lastCopy = nullptr;
+    softwareBuffers = nullptr;
+    activeThreads = 0;
+    for (auto &row : ready) row.store(3);
+}
+
+void Gpu3DRenderer::releaseBuffers() {
     // Let a hardware frame finish, since it writes to this renderer
     finishHardwareFrame();
 
@@ -94,7 +113,8 @@ Gpu3DRenderer::~Gpu3DRenderer() {
         threads[i]->join();
         delete threads[i];
     }
-    delete softwareBuffers;
+    threads.clear();
+    delete[] softwareBuffers;
     core->gpu.freeHiRes3D(hardwareCopy);
     core->gpu.freeHiRes3D(lastCopy);
 }
@@ -104,7 +124,7 @@ void Gpu3DRenderer::forgetHardwareRows(int first, int count) {
     // own core; readers on other cores also drop the rows they're about to read from theirs, in case that doesn't
     // reach them, which costs little
     if (hardwareFrame && hardwareBuffer)
-        DCInvalidateRange(&hardwareBuffer[first * 256 * 2], count * 256 * 2 * sizeof(uint32_t));
+        DCInvalidateRange(&hardwareBuffer[first * stride], count * stride * sizeof(uint32_t));
 }
 
 uint32_t *Gpu3DRenderer::takeHardwareCopy() {
@@ -172,40 +192,32 @@ uint32_t Gpu3DRenderer::rgba5ToRgba6(uint32_t color) {
 }
 
 uint32_t *Gpu3DRenderer::getLine(int line) {
-    // Get 2 lines when high-res is enabled, to ensure they're both finished
-    if (resShift) {
-        uint32_t *data = getLine1(line * 2);
-        getLine1(line * 2 + 1);
-        return data;
-    }
-
-    return getLine1(line);
+    // Wait for every row covered by this DS scanline.
+    uint32_t *data = getLine1(line * scale);
+    for (int i = 1; i < scale; i++) getLine1(line * scale + i);
+    return data;
 }
 
-uint32_t *Gpu3DRenderer::getNativeLine(int line, int &shift) {
-    // Get a line to read at the DS's resolution, giving the shift between the pixels to read
-    // A hardware renderer can leave high-res frames at that resolution too, which misses the cache half as often as
-    // reading every other pixel of the high-res rows, so only that row is dropped from the cache
-    if (resShift && hardwareFrame) {
-        getLine1(line * 2, false);
-        getLine1(line * 2 + 1, false);
+uint32_t *Gpu3DRenderer::getNativeLine(int line, int &step) {
+    step = scale;
+    if (scale > 1 && hardwareFrame) {
+        for (int i = 0; i < scale; i++) getLine1(line * scale + i, false);
         uint32_t *data;
         if (uint32_t *native = hardwareNative) {
             DCInvalidateRange(&native[line * 256], 256 * sizeof(uint32_t));
-            shift = 0;
+            step = 1;
             data = &native[line * 256];
         }
         else {
-            forgetHardwareRows(line * 2, 2);
-            shift = 1;
-            data = lineData(line * 2);
+            forgetHardwareRows(line * scale, scale);
+            data = lineData(line * scale);
         }
 #ifdef FRAME_CAPTURE
         // Record the row as the 2D engine reads it, at the DS's resolution
         if (line < 192) {
             if (FrameCapture::Frame *capture = FrameCapture::slot(FrameCapture::emuFrame)) {
                 for (int x = 0; x < 256; x++)
-                    capture->layer[line * 256 + x] = data[x << shift];
+                    capture->layer[line * 256 + x] = data[x * step];
                 capture->rowRender[line] = FrameCapture::renderId;
                 capture->rowVCount[line] = core->gpu.readVCount();
             }
@@ -213,7 +225,6 @@ uint32_t *Gpu3DRenderer::getNativeLine(int line, int &shift) {
 #endif
         return data;
     }
-    shift = resShift;
     return getLine(line);
 }
 
@@ -221,7 +232,7 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
     // If a thread is falling behind, see if this thread can help out instead of waiting around
     // Threads go back for the final pass after drawing their next scanline, so check 2 scanlines ahead
     // There's nothing to help with when the hardware renderer is drawing the frame
-    if (!hardwareFrame && ready[line].load() < 3 && line + activeThreads * 2 < (192 << resShift)) {
+    if (!hardwareFrame && ready[line].load() < 3 && line + activeThreads * 2 < (192 * scale)) {
         int next = line + activeThreads * 2;
         switch (ready[next].exchange(1)) {
         case 0: {
@@ -258,7 +269,7 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
     if (forget) forgetHardwareRows(line, 1);
 #ifdef FRAME_CAPTURE
     // Record the row as the 2D engine gets it, with the 3D frame it's from and when it was read
-    if (!resShift && line < 192) {
+    if (scale == 1 && line < 192) {
         if (FrameCapture::Frame *capture = FrameCapture::slot(FrameCapture::emuFrame)) {
             memcpy(&capture->layer[line * 256], lineData(line), 256 * sizeof(uint32_t));
             capture->rowRender[line] = FrameCapture::renderId;
@@ -268,10 +279,10 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
 #endif
 #ifdef GPU_DUMP
     // Save the finished 3D layer of frames whose polygons were dumped, as the 2D engine gets it
-    if (!dumpLayerPath.empty()) {
+    if (!dumpLayerPath.empty() && line % scale == 0) {
         static uint32_t layer[256 * 192];
-        memcpy(&layer[line * 256], lineData(line), 256 * sizeof(uint32_t));
-        if (line == 191) {
+        for (int x = 0; x < 256; x++) layer[line / scale * 256 + x] = lineData(line)[x * scale];
+        if (line / scale == 191) {
             {
                 std::lock_guard<FileLock> fileGuard(fileLock());
                 if (FILE *file = fopen(dumpLayerPath.c_str(), "wb")) {
@@ -292,8 +303,8 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
 void Gpu3DRenderer::prepareSoftware() {
     // Calculate the scanline bounds for each polygon
     for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
-        polygonTop[i] = 192 * 2;
-        polygonBot[i] = 0 * 2;
+        polygonTop[i] = 192 * scale;
+        polygonBot[i] = 0;
 
         _Polygon *polygon = &core->gpu3D.polygonsOut[i];
         for (int j = 0; j < polygon->size; j++) {
@@ -307,7 +318,7 @@ void Gpu3DRenderer::prepareSoftware() {
 
         // Keep high-res texture coordinates to the texels the DS would sample
         int32_t *bounds = polygonTexBounds[i];
-        if (!textureBounds(polygon, resShift, bounds)) {
+        if (!textureBounds(polygon, scale, bounds)) {
             bounds[0] = bounds[1] = INT32_MIN;
             bounds[2] = bounds[3] = INT32_MAX;
         }
@@ -315,21 +326,21 @@ void Gpu3DRenderer::prepareSoftware() {
 
     // List the polygons on each scanline in order, so drawing a scanline doesn't have to check every polygon
     // Each scanline's list starts where the previous one ends, sized by counting the polygons on each scanline
-    int counts[192 * 2 + 1] = {};
+    int counts[192 * 4 + 1] = {};
     int total = 0;
     for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
-        int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * 2);
+        int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * scale);
         for (int j = top; j < bot; j++) counts[j]++;
         total += std::max(bot - top, 0);
     }
     linePolygons.resize(total);
-    for (int j = 0, start = 0; j <= 192 * 2; j++) {
+    for (int j = 0, start = 0; j <= 192 * scale; j++) {
         lineStarts[j] = start;
         start += counts[j];
         counts[j] = lineStarts[j];
     }
     for (int i = 0; i < core->gpu3D.polygonCountOut; i++) {
-        int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * 2);
+        int top = std::max(polygonTop[i], 0), bot = std::min(polygonBot[i], 192 * scale);
         for (int j = top; j < bot; j++) linePolygons[counts[j]++] = i;
     }
 }
@@ -442,9 +453,6 @@ void Gpu3DRenderer::drawScanline(int line) {
         }
 #endif
 
-        // Update the resolution shift for the next frame
-        resShift = Settings::highRes3D;
-
         // Stop holding the last high-res frame, since a new one is being drawn
         core->gpu.freeHiRes3D(lastCopy);
         lastCopy = nullptr;
@@ -465,13 +473,13 @@ void Gpu3DRenderer::drawScanline(int line) {
         hardwareFrame = hardwareNext;
         if (hardwareFrame) {
             activeThreads = 0;
-            hardwareLines = 192 << resShift;
+            hardwareLines = 192 * scale;
             for (int i = 0; i < hardwareLines; i++)
                 ready[i].store(0);
 
             // Give it somewhere to copy high-res frames for the frontend, so they don't have to be copied here
             hardwareCopyState.store(0);
-            if (resShift && !hardwareCopy)
+            if (scale > 1 && !hardwareCopy)
                 hardwareCopy = core->gpu.newHiRes3D();
             hardwareReading.store(true);
             hardware->render(this);
@@ -482,7 +490,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         // Make sure the software buffers exist, leaving the frame blank if there's no memory for them
         if (!allocBuffers()) {
             activeThreads = 0;
-            for (int i = 0; i < (192 << resShift); i++)
+            for (int i = 0; i < (192 * scale); i++)
                 ready[i].store(3);
             EP_ADD(EP_JOIN3D, join);
             return;
@@ -491,7 +499,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         // Set up threaded 3D rendering if enabled
         if ((activeThreads = Settings::threaded3D & 0xF)) {
             // Mark the scanlines as not ready
-            for (int i = 0; i < (192 << resShift); i++)
+            for (int i = 0; i < (192 * scale); i++)
                 ready[i].store(0);
 
             // Create threads to draw the scanlines
@@ -503,36 +511,26 @@ void Gpu3DRenderer::drawScanline(int line) {
 
     // Draw scanlines normally when threading is disabled
     if (activeThreads == 0 && !hardwareFrame && softwareBuffers) {
-        if (resShift) {
-            // Draw two scanlines at a time when high-res is enabled
-            for (int i = line * 2; i < line * 2 + 2; i++) {
-                drawScanline1(i);
-                if (i > 0) finishScanline(i - 1);
-                if (i == 383) finishScanline(383);
-            }
-        }
-        else {
-            // Draw one scanline at a time
-            drawScanline1(line);
-            if (line > 0) finishScanline(line - 1);
-            if (line == 191) finishScanline(191);
+        for (int i = line * scale; i < (line + 1) * scale; i++) {
+            drawScanline1(i);
+            if (i > 0) finishScanline(i - 1);
+            if (i == 192 * scale - 1) finishScanline(i);
         }
     }
 }
 
 #ifdef GPU_DUMP
 void Gpu3DRenderer::softwareFrame(uint32_t *out) {
-    // Draw the current frame in software for debug builds to compare with a hardware renderer, at twice the size with
-    // high-res 3D
+    // Draw the current frame in software for debug builds to compare with a hardware renderer at the same scale
     if (!allocBuffers()) return;
-    int height = 192 << resShift, width = 256 << resShift;
+    int height = 192 * scale, width = 256 * scale;
     for (int i = 0; i < height; i++) {
         drawScanline1(i);
         if (i > 0) finishScanline(i - 1);
     }
     finishScanline(height - 1);
     for (int y = 0; y < height; y++)
-        memcpy(&out[y * width], &framebuffer[0][y * 256 * 2], width * sizeof(uint32_t));
+        memcpy(&out[y * width], &framebuffer[0][y * stride], width * sizeof(uint32_t));
 }
 #endif
 
@@ -540,7 +538,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
     // Draw the 3D scanlines in a threaded sequence
     // The amount of scanlines skipped per thread depends on the number of active threads
     // Together, they render the entire 3D image
-    int i, end = 192 << resShift;
+    int i, end = 192 * scale;
     for (i = thread; i < end; i += activeThreads) {
         switch (ready[i].exchange(1)) {
         case 0: {
@@ -579,7 +577,7 @@ void Gpu3DRenderer::drawThreaded(int thread) {
 
     // Wait for this thread's final scanline and its surrounding scanlines to be drawn
     SpinWait spin;
-    while (ready[prev - 1].load() < 2 || ready[prev].load() < 2 || (prev < 191 && ready[prev + 1].load() < 2))
+    while (ready[prev - 1].load() < 2 || ready[prev].load() < 2 || (prev < end - 1 && ready[prev + 1].load() < 2))
         spin.pause();
 
     // Finish this thread's final scanline
@@ -600,7 +598,7 @@ void Gpu3DRenderer::drawScanline1(int line) {
         (0x3F << 15) | (((clearColor & 0x001F0000) && ((clearColor & 0x001F0000) >> 16) < 31) << 12);
 
     // Clear the scanline buffers with the clear values
-    int start = line * 256 * 2, end = start + (256 << resShift);
+    int start = line * stride, end = start + (256 * scale);
     // Zero whole cache blocks first, so the CPU doesn't fetch lines from memory that are about to be overwritten
     uint32_t *buffers[] = { &framebuffer[0][start], (uint32_t*)&depthBuffer[0][start], &attribBuffer[0][start] };
     for (uint32_t *buffer : buffers) {
@@ -614,10 +612,10 @@ void Gpu3DRenderer::drawScanline1(int line) {
         // which repeat from the clear image offset; colors are opaque or transparent by bit 15, and depths have the
         // fog flag in bit 15, while the polygon ID is still the clear color's
         uint8_t *colors = core->memory.tex3D[2], *depths = core->memory.tex3D[3];
-        int y = ((line >> resShift) + (clearImageOffset >> 8)) & 0xFF;
+        int y = ((line / scale) + (clearImageOffset >> 8)) & 0xFF;
         uint32_t idAttrib = attrib & ~(BIT(12) | BIT(13));
         for (int i = start; i < end; i++) {
-            int x = (((i - start) >> resShift) + clearImageOffset) & 0xFF;
+            int x = (((i - start) / scale) + clearImageOffset) & 0xFF;
             uint16_t c = colors ? U8TO16(colors, (y * 256 + x) * 2) : 0;
             uint16_t d = depths ? U8TO16(depths, (y * 256 + x) * 2) : 0;
             framebuffer[0][i] = BIT(26) | rgba5ToRgba6(((c & BIT(15)) ? (0x1F << 15) : 0) | (c & 0x7FFF));
@@ -659,9 +657,9 @@ void Gpu3DRenderer::drawScanline1(int line) {
 void Gpu3DRenderer::finishScanline(int line) {
     // Perform edge marking if enabled
     if (disp3DCnt & BIT(5)) {
-        int offset = line * 256 * 2;
-        int w = (256 << resShift) - 1;
-        int h = (192 << resShift) - 1;
+        int offset = line * stride;
+        int w = (256 * scale) - 1;
+        int h = (192 * scale) - 1;
 
         for (int i = offset; i <= offset + w; i++) {
             if (attribBuffer[0][i] & BIT(14)) { // Edge bit
@@ -669,16 +667,16 @@ void Gpu3DRenderer::finishScanline(int line) {
                 uint32_t id[4] = {
                     (((i & w) > 0) ? attribBuffer[0][i - 1] : (clearColor >> 24)) & 0x3F, // Left
                     (((i & w) < w) ? attribBuffer[0][i + 1] : (clearColor >> 24)) & 0x3F, // Right
-                    ((line > 0) ? attribBuffer[0][i - 512] : (clearColor >> 24)) & 0x3F, // Up
-                    ((line < h) ? attribBuffer[0][i + 512] : (clearColor >> 24)) & 0x3F // Down
+                    ((line > 0) ? attribBuffer[0][i - stride] : (clearColor >> 24)) & 0x3F, // Up
+                    ((line < h) ? attribBuffer[0][i + stride] : (clearColor >> 24)) & 0x3F // Down
                 };
 
                 // Get the depth values of the surrounding pixels
                 int32_t depth[4] = {
                     (((i & w) > 0) ? depthBuffer[0][i - 1] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Left
                     (((i & w) < w) ? depthBuffer[0][i + 1] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Right
-                    ((line > 0) ? depthBuffer[0][i - 512] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Up
-                    ((line < h) ? depthBuffer[0][i + 512] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))) // Down
+                    ((line > 0) ? depthBuffer[0][i - stride] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))), // Up
+                    ((line < h) ? depthBuffer[0][i + stride] : ((clearDepth == 0x7FFF) ? 0xFFFFFF : (clearDepth << 9))) // Down
                 };
 
                 // Check the surrounding pixels, and mark the edge if at least one has a different ID and greater depth
@@ -699,7 +697,7 @@ void Gpu3DRenderer::finishScanline(int line) {
         int fogStep = 0x400 >> ((disp3DCnt & 0x0F00) >> 8);
 
         for (int layer = 0; layer < ((disp3DCnt & BIT(4)) ? 2 : 1); layer++) { // Apply to the back layer as well if anti-aliased
-            int start = line * 256 * 2, end = start + (256 << resShift);
+            int start = line * stride, end = start + (256 * scale);
             for (int i = start; i < end; i++) {
                 if (attribBuffer[layer][i] & BIT(13)) { // Fog bit
                     // Determine the fog table index for the current pixel's depth
@@ -740,7 +738,7 @@ void Gpu3DRenderer::finishScanline(int line) {
 
     // Perform anti-aliasing if enabled
     if (disp3DCnt & BIT(4)) {
-        int start = line * 256 * 2, end = start + (256 << resShift);
+        int start = line * stride, end = start + (256 * scale);
         for (int i = start; i < end; i++) {
             if (((attribBuffer[0][i] >> 15) & 0x3F) < 0x3F) { // Edge not opaque
                 // Blend with the lower pixel, or simply set the alpha if the lower pixel has alpha 0
@@ -826,14 +824,14 @@ uint64_t Gpu3DRenderer::hashTexture(_Polygon *polygon, bool palette, std::vector
     return hash;
 }
 
-bool Gpu3DRenderer::textureBounds(_Polygon *polygon, int shift, int32_t bounds[4]) {
+bool Gpu3DRenderer::textureBounds(_Polygon *polygon, int scale, int32_t bounds[4]) {
     // At high resolution, pixels between the DS's own sample points can read texels the DS never shows, such as the
     // edge of the next image in a texture atlas, which draws a line along the polygon's edge. The DS samples pixels at
     // their top-left corners, so its last pixels on the right and bottom are a native pixel short of those edges; the
     // texels it can read are those at the polygon's vertices, brought in by one native pixel's change on those sides
     // This is only worked out for polygons with the same W at every vertex, whose texture coordinates change linearly
     // across the screen; with perspective, the change across a pixel varies, and is left alone
-    if (!shift || !polygon->textureFmt || polygon->size < 3)
+    if (scale == 1 || !polygon->textureFmt || polygon->size < 3)
         return false;
     Vertex *v = &core->gpu3D.verticesOut[polygon->vertices];
     for (int i = 1; i < polygon->size; i++)
@@ -876,8 +874,8 @@ bool Gpu3DRenderer::textureBounds(_Polygon *polygon, int shift, int32_t bounds[4
         minY = std::min<int32_t>(minY, v[i].y);
         maxY = std::max<int32_t>(maxY, v[i].y);
     }
-    float stepX = float(1 << shift) * (maxX - minX) / (maxX - minX + 1);
-    float stepY = float(1 << shift) * (maxY - minY) / (maxY - minY + 1);
+    float stepX = float(scale) * (maxX - minX) / (maxX - minX + 1);
+    float stepY = float(scale) * (maxY - minY) / (maxY - minY + 1);
     float loS = minS - (stepX * std::min(dsdx, 0.0f) + stepY * std::min(dsdy, 0.0f));
     float hiS = maxS - (stepX * std::max(dsdx, 0.0f) + stepY * std::max(dsdy, 0.0f));
     float loT = minT - (stepX * std::min(dtdx, 0.0f) + stepY * std::min(dtdy, 0.0f));
@@ -1650,7 +1648,7 @@ void Gpu3DRenderer::getSpan(int line, int polygonIndex, Span &span) {
         const Vertex *top = vertices[v[i2]], *bottom = vertices[v[i2 + 1]];
         if (top->y > bottom->y) SWAP(top, bottom); // X-major edges were ordered by X
         int32_t zOffset = (abs(bottom->x - top->x) >= bottom->y - top->y && bottom->y != top->y &&
-            (i ^ (bottom->x < top->x))) ? (1 << resShift) : 0;
+            (i ^ (bottom->x < top->x))) ? scale : 0;
         ze[i] = interpolateZEdge(top->z, bottom->z, line - top->y + zOffset, bottom->y - top->y);
         
         // Fall back to linear interpolation if the W values are equal and their lower bits are clear
@@ -1736,7 +1734,7 @@ void Gpu3DRenderer::drawPolygon(int line, int polygonIndex) {
     if (polygon->mode == 3 && polygon->id == 0) { // Shadow mask polygon
         // Clear the stencil buffer at the start of a shadow mask polygon group
         if (!stencilClear[line]) {
-            memset(&stencilBuffer[line * 256 * 2], 0, 256 << resShift);
+            memset(&stencilBuffer[line * stride], 0, 256 * scale);
             stencilClear[line] = true;
         }
     }
@@ -1803,7 +1801,7 @@ template <bool wBuffer, bool antiAlias, bool textured> void Gpu3DRenderer::drawS
             return 0;
         else if (x >= x4) // Clamp max
             return (1 << 8);
-        else if (resShift && ((x - x1) >> 8)) // 64-bit for upscaling
+        else if (scale > 1 && ((x - x1) >> 8)) // 64-bit for upscaling
             return (uint64_t(we[0] * (x - x1)) << 8) / (we[1] * (x4 - x) + we[0] * (x - x1));
         else // 32-bit
             return ((we[0] * (x - x1)) << 8) / (we[1] * (x4 - x) + we[0] * (x - x1));
@@ -1817,11 +1815,11 @@ template <bool wBuffer, bool antiAlias, bool textured> void Gpu3DRenderer::drawS
             x = x3;
 
         // Invalid viewports can cause out-of-bounds vertices, so only draw within bounds
-        if (x >= uint32_t(256 << resShift))
+        if (x >= uint32_t(256 * scale))
             break;
 
         bool layer = 0;
-        int i = line * 256 * 2 + x;
+        int i = line * stride + x;
 
         // Calculate the depth value of the current pixel
         // With W-buffering it comes from the interpolation factor, which is otherwise only worked out for pixels that

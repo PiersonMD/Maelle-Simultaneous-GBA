@@ -817,21 +817,25 @@ void Gpu3D::endBatch(uint32_t end, uint32_t pipe, bool halted, uint32_t cycles) 
 
 void Gpu3D::processVertices() {
     // Scale the viewport based on the high-res 3D setting
-    bool resShift = Settings::highRes3D;
-    uint16_t x = viewport[0] << resShift;
-    uint16_t y = viewport[1] << resShift;
-    uint16_t w = viewport[2] << resShift;
-    uint16_t h = viewport[3] << resShift;
-    uint16_t xMask = (0x200 << resShift) - 1;
-    uint16_t yMask = (0x100 << resShift) - 1;
+    int scale = core->gpu3DRenderer.getScale();
+    uint16_t x = viewport[0] * scale;
+    uint16_t y = viewport[1] * scale;
+    uint16_t w = viewport[2] * scale;
+    uint16_t h = viewport[3] * scale;
+    // Wrap in the scaled DS coordinate space. Only 3x needs a non-power-of-two modulus.
+    auto wrap = [scale](int value, int range) {
+        if (scale != 3) return value & (range * scale - 1);
+        int rem = value % (range * 3);
+        return rem < 0 ? rem + range * 3 : rem;
+    };
 
     // Normalize and scale new vertices to the viewport
     // X coordinates are 9-bit and Y coordinates are 8-bit; invalid viewports can cause wraparound
     // Z coordinates (and depth values in general) are 24-bit
     for (int i = processCount; i < vertexCountIn; i++) {
         if (verticesIn[i].w != 0) {
-            verticesIn[i].x = (divide(( (int64_t)verticesIn[i].x + verticesIn[i].w) * w, verticesIn[i].w * 2) + x) & xMask;
-            verticesIn[i].y = (divide((-(int64_t)verticesIn[i].y + verticesIn[i].w) * h, verticesIn[i].w * 2) + y) & yMask;
+            verticesIn[i].x = wrap(divide(( (int64_t)verticesIn[i].x + verticesIn[i].w) * w, verticesIn[i].w * 2) + x, 0x200);
+            verticesIn[i].y = wrap(divide((-(int64_t)verticesIn[i].y + verticesIn[i].w) * h, verticesIn[i].w * 2) + y, 0x100);
             // Depths are kept to the 24-bit range, as melonDS does: a vertex on the near plane can land just below 0,
             // and an unsigned depth there would wrap when interpolated along an edge to a vertex in front of it
             int64_t z = (((((int64_t)verticesIn[i].z << 14) / verticesIn[i].w) + 0x3FFF) << 9);
@@ -884,6 +888,20 @@ void Gpu3D::swapBuffers() {
         state = GX_IDLE;
         if (fifo.size() == 0) gxStat &= ~BIT(27); // Commands not executing
     }
+}
+
+void Gpu3D::rescaleVertices(int oldScale, int newScale) {
+    // At V-blank the geometry worker can still be swapping buffers. Only vertices already
+    // through the viewport transform have screen coordinates. The rest are in clip space.
+    sync();
+    auto rescale = [&](Vertex *vertices, int count) {
+        for (int i = 0; i < count; i++) {
+            vertices[i].x = int64_t(vertices[i].x) * newScale / oldScale;
+            vertices[i].y = int64_t(vertices[i].y) * newScale / oldScale;
+        }
+    };
+    rescale(verticesOut, vertexCountOut);
+    rescale(verticesIn, processCount);
 }
 
 void Gpu3D::finishSwap() {
@@ -1758,14 +1776,15 @@ void Gpu3D::sortPolygons(bool manual) {
     // translucent polygons that overlap blended differently between frames
     // Wire-frame polygons (alpha 0) count as solid, and Y is taken at native resolution so high-res 3D sorts the same
     if (polygonCountIn < 2) return;
-    bool resShift = Settings::highRes3D;
+    int scale = core->gpu3DRenderer.getScale();
     static uint64_t keys[sizeof(polygons1) / sizeof(_Polygon)];
     bool sorted = true;
     for (int i = 0; i < polygonCountIn; i++) {
         _Polygon &p = polygonsIn[i];
         int top = 192, bottom = 0;
         for (int j = 0; j < p.size; j++) {
-            int y = verticesIn[p.vertices + j].y >> resShift;
+            int scaledY = verticesIn[p.vertices + j].y;
+            int y = scale == 3 ? scaledY / 3 : scaledY >> (scale / 2);
             top = std::min(top, y);
             bottom = std::max(bottom, y);
         }

@@ -112,6 +112,19 @@ Gpu::~Gpu() {
 
     // Clean up any queued framebuffers
     freeFramebuffer(drawBuffer);
+    discardFrames();
+}
+
+void Gpu::changeScale3D(int scale) {
+    // The frontend has stopped both frame production and consumption at V-blank.
+    if (scale < 1 || scale > 4 || core->gpu3DRenderer.getScale() == scale) return;
+    discardFrames();
+    core->gpu3DRenderer.changeScale(scale);
+    invalidate3D();
+}
+
+void Gpu::discardFrames() {
+    ready.store(false);
     while (!framebuffers.empty()) {
         Buffers &buffers = framebuffers.front();
         freeFramebuffer(buffers.framebuffer);
@@ -120,8 +133,7 @@ Gpu::~Gpu() {
         freeFramebuffer(buffers.captured.source);
         framebuffers.pop();
     }
-    freeFramebuffer(capture.hiRes);
-    freeFramebuffer(capture.source);
+    dropCapture();
 }
 
 void Gpu::init() {
@@ -197,7 +209,8 @@ static constexpr Rgb6Table rgb6Table;
 
 uint32_t *Gpu::newHiRes3D() {
     // Allocate a buffer for a high-res 3D frame
-    return newFramebuffer(256 * 192 * 4);
+    int scale = core->gpu3DRenderer.getScale();
+    return newFramebuffer(256 * 192 * scale * scale);
 }
 
 void Gpu::freeHiRes3D(uint32_t *buffer) {
@@ -269,7 +282,7 @@ void Gpu::markHiResCapture(Buffers &buffers, bool mixed, bool swapped) {
         capture.current ^= 1;
         clearCapture(captures[capture.current]);
     }
-    capture.mark = Settings::highRes3D && capture.hiRes;
+    capture.mark = core->gpu3DRenderer.getScale() > 1 && capture.hiRes;
 }
 
 void Gpu::dropCapture() {
@@ -303,8 +316,9 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D, int *screens
     lastFrameId = buffers.id;
 
     // When the caller takes high-res 3D frames to draw them itself, output native frames with 3D pixels marked
+    int scale = std::max(2, core->gpu3DRenderer.getScale());
     bool upscale = (frontendUpscale >= 0) ? (frontendUpscale && !hiRes3D) :
-        (Settings::highRes3D && !hiRes3D);
+        (core->gpu3DRenderer.getScale() > 1 && !hiRes3D);
 
     if (gbaCrop) {
         // Output the frame in RGB8 format, cropped for GBA, or hand over the 15-bit one for a caller that converts it
@@ -316,10 +330,10 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D, int *screens
         else if (upscale) {
             // GBA doesn't have 3D, but draw the screen upscaled for consistency
             for (int y = 0; y < 160; y++) {
-                uint32_t *line = &out[y * 240 * 4];
+                uint32_t *line = &out[y * 240 * scale * scale];
                 for (int x = 0; x < 240; x++)
-                    line[x * 2] = line[x * 2 + 1] = rgb5ToRgb8(buffers.framebuffer[y * 256 + x]);
-                memcpy(&line[240 * 2], line, 240 * 8);
+                    std::fill_n(line + x * scale, scale, rgb5ToRgb8(buffers.framebuffer[y * 256 + x]));
+                for (int i = 1; i < scale; i++) memcpy(line + i * 240 * scale, line, 240 * scale * sizeof(uint32_t));
             }
         }
         else {
@@ -357,15 +371,15 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D, int *screens
         else if (upscale) {
             // GBA doesn't have 3D, but draw the screen upscaled for consistency
             for (int y = 0; y < 192; y++) {
-                uint32_t *line = &out[offset * 4 + y * 256 * 4];
+                uint32_t *line = &out[offset * scale * scale + y * 256 * scale * scale];
                 for (int x = 0; x < 256; x++)
-                    line[x * 2] = line[x * 2 + 1] = rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
-                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2));
-                memcpy(&line[256 * 2], line, 256 * 8);
+                    std::fill_n(line + x * scale, scale, rgb5ToRgb8((x >= 8 && x < 248 && y >= 16 && y < 176) ? buffers.
+                        framebuffer[(y - 16) * 256 + x - 8] : core->memory.read<uint16_t>(0, base + (y * 256 + x) * 2)));
+                for (int i = 1; i < scale; i++) memcpy(line + i * 256 * scale, line, 256 * scale * sizeof(uint32_t));
             }
 
             // Clear the secondary display
-            memset(&out[(256 * 192 - offset) * 4], 0, 256 * 192 * 4 * sizeof(uint32_t));
+            memset(&out[(256 * 192 - offset) * scale * scale], 0, 256 * 192 * scale * scale * sizeof(uint32_t));
         }
         else {
             // Draw to a native resolution buffer
@@ -386,50 +400,27 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D, int *screens
             buffers.framebuffer = nullptr;
         }
         else if (upscale) {
-            if (buffers.hiRes3D) {
-                // Draw the screens upscaled, replacing any 3D pixels with high-res output, and pixels showing a
-                // captured 3D frame with that frame's high-res output
-                // Both screens use the same high-res lines, since 3D can be on either of them
-                // A scrolled 3D layer reads the high-res frame moved; its 3D pixels all come from within it
-                for (int y = 0; y < 192 * 2; y++) {
-                    const uint32_t *line = &buffers.framebuffer[y * 256];
-                    const uint32_t *hiRes3DLine = &buffers.hiRes3D[(y % 192) * 256 * 4];
-                    const CaptureOut &cap = buffers.captured;
-                    const uint32_t *hiResCaptureLine = cap.hiRes ? &cap.hiRes[(y % 192) * 256 * 4] : nullptr;
-                    const uint32_t *sourceLine = cap.source ? &cap.source[cap.sourceHalf * 256 * 192 + (y % 192) * 256] :
-                        nullptr;
-                    uint32_t *out0 = &out[y * 256 * 4], *out1 = out0 + 256 * 2;
-                    for (int x = 0; x < 256; x++) {
-                        uint32_t value = line[x];
-                        bool capture = !(value & BIT(26)) && (value & BIT(27)) && hiResCaptureLine &&
-                            (!sourceLine || (sourceLine[x] & BIT(26)));
-                        const uint32_t *hiRes = capture ? hiResCaptureLine : hiRes3DLine;
-                        int src = x + (capture ? cap.shift : buffers.shift3D);
-                        if (((value & BIT(26)) || capture) && src >= 0 && src < 256) { // 3D
-                            uint32_t value2 = hiRes[src * 2 + 0];
-                            out0[x * 2 + 0] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-                            value2 = hiRes[src * 2 + 1];
-                            out0[x * 2 + 1] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-                            value2 = hiRes[src * 2 + 512];
-                            out1[x * 2 + 0] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-                            value2 = hiRes[src * 2 + 513];
-                            out1[x * 2 + 1] = rgb6ToRgb8((value2 & 0xFC0000) ? value2 : value);
-                        }
-                        else {
-                            uint32_t color = rgb6ToRgb8(value);
-                            out0[x * 2 + 0] = out0[x * 2 + 1] = color;
-                            out1[x * 2 + 0] = out1[x * 2 + 1] = color;
+            // Expand native pixels and replace visible 3D with the corresponding scaled samples.
+            const CaptureOut &cap = buffers.captured;
+            int width = 256 * scale;
+            for (int y = 0; y < 192 * 2; y++) {
+                int row = (y % 192) * 256;
+                for (int x = 0; x < 256; x++) {
+                    uint32_t value = buffers.framebuffer[y * 256 + x];
+                    bool capture = !(value & BIT(26)) && (value & BIT(27)) && cap.hiRes &&
+                        (!cap.source || (cap.source[cap.sourceHalf * 256 * 192 + row + x] & BIT(26)));
+                    int src = x + (capture ? cap.shift : buffers.shift3D);
+                    const uint32_t *pixels = capture ? cap.hiRes : (value & BIT(26)) ? buffers.hiRes3D : nullptr;
+                    if (src < 0 || src >= 256) pixels = nullptr;
+                    if (pixels) pixels += row * scale * scale + src * scale;
+                    uint32_t *dst = &out[(y * width + x) * scale];
+                    for (int dy = 0; dy < scale; dy++) {
+                        for (int dx = 0; dx < scale; dx++) {
+                            int i = dy * width + dx;
+                            uint32_t sample = pixels ? pixels[i] : 0;
+                            dst[i] = rgb6ToRgb8((sample & 0xFC0000) ? sample : value);
                         }
                     }
-                }
-            }
-            else {
-                // Even when 3D isn't enabled, draw the screens upscaled for consistency
-                for (int y = 0; y < 192 * 2; y++) {
-                    uint32_t *line = &out[y * 256 * 4];
-                    for (int x = 0; x < 256; x++)
-                        line[x * 2] = line[x * 2 + 1] = rgb6ToRgb8(buffers.framebuffer[y * 256 + x]);
-                    memcpy(&line[256 * 2], line, 256 * 8);
                 }
             }
         }
@@ -842,21 +833,22 @@ void Gpu::scanline355() {
             }
 
             // Copy the upscaled 3D output to a new buffer if enabled
-            if (Settings::highRes3D && (core->gpu2D[0].readDispCnt() & BIT(3))) {
+            if (core->gpu3DRenderer.getScale() > 1 && (core->gpu2D[0].readDispCnt() & BIT(3))) {
                 // Use the copy a hardware renderer made if there is one, since reading its output is slow
                 HB_TIMER(hbHiRes);
                 EP_START(hiRes);
                 // If the 3D frame wasn't drawn again, it's the same as the last one, so that can be shown again
                 if (!(buffers.hiRes3D = core->gpu3DRenderer.takeHardwareCopy()) &&
                         !(buffers.hiRes3D = core->gpu3DRenderer.reuseHardwareCopy())) {
-                    buffers.hiRes3D = newFramebuffer(256 * 192 * 4);
+                    int scale = core->gpu3DRenderer.getScale();
+                    buffers.hiRes3D = newHiRes3D();
                     uint32_t *frame = core->gpu3DRenderer.getLine(0);
-                    core->gpu3DRenderer.forgetHardwareRows(0, 384);
+                    core->gpu3DRenderer.forgetHardwareRows(0, 192 * scale);
                     // Before anything is drawn there's only a blank line, so the frame is transparent
-                    if (core->gpu3DRenderer.hasFrame())
-                        memcpy(buffers.hiRes3D, frame, 256 * 192 * 4 * sizeof(uint32_t));
-                    else
-                        memset(buffers.hiRes3D, 0, 256 * 192 * 4 * sizeof(uint32_t));
+                    if (buffers.hiRes3D && core->gpu3DRenderer.hasFrame())
+                        memcpy(buffers.hiRes3D, frame, 256 * 192 * scale * scale * sizeof(uint32_t));
+                    else if (buffers.hiRes3D)
+                        memset(buffers.hiRes3D, 0, 256 * 192 * scale * scale * sizeof(uint32_t));
                 }
                 // BG0HOFS scrolls the 3D layer, so the high-res frame is read moved by the scroll the 2D engine drew it
                 // with, as DS pixels; copying it moved here instead cost the console ~7.8 ms a frame
@@ -1204,13 +1196,13 @@ bool Gpu::captureLine(uint32_t cnt, int line, const uint32_t *rawLine, bool dire
     switch ((cnt & 0x60000000) >> 29) { // Capture source
     case 0: { // Source A
         // Choose from 2D engine A or the 3D engine
-        // In high-res mode, skip every other pixel when capturing 3D
-        const uint32_t *source = (cnt & BIT(24)) ? core->gpu3DRenderer.getLine(line) : rawLine;
-        bool resShift = (Settings::highRes3D && (cnt & BIT(24)));
+        // In high-res mode, sample one pixel per DS column when capturing 3D
+        int step = 1;
+        const uint32_t *source = (cnt & BIT(24)) ? core->gpu3DRenderer.getNativeLine(line, step) : rawLine;
 
         // Copy a scanline to memory
         for (int i = 0; i < width; i++) {
-            uint16_t color = rgb6ToRgb5(source[i << resShift]);
+            uint16_t color = rgb6ToRgb5(source[i * step]);
             if (dst) writeLsb<uint16_t>(&dst[i * 2], color);
             else core->memory.write<uint16_t>(0, base + ((writeOffset + i * 2) & 0x1FFFF), color);
         }
@@ -1236,9 +1228,9 @@ bool Gpu::captureLine(uint32_t cnt, int line, const uint32_t *rawLine, bool dire
 
     default: { // Blended
         // Choose from 2D engine A or the 3D engine
-        // In high-res mode, skip every other pixel when capturing 3D
-        const uint32_t *source = (cnt & BIT(24)) ? core->gpu3DRenderer.getLine(line) : rawLine;
-        bool resShift = (Settings::highRes3D && (cnt & BIT(24)));
+        // In high-res mode, sample one pixel per DS column when capturing 3D
+        int step = 1;
+        const uint32_t *source = (cnt & BIT(24)) ? core->gpu3DRenderer.getNativeLine(line, step) : rawLine;
 
         // Get the VRAM source address for the current scanline, or the display FIFO's pixels
         uint32_t readOffset = ((cnt & 0x0C000000) >> 11) + line * width * 2;
@@ -1259,7 +1251,7 @@ bool Gpu::captureLine(uint32_t cnt, int line, const uint32_t *rawLine, bool dire
         // Copy a scanline to memory
         for (int i = 0; i < width; i++) {
             // Get colors from the two sources
-            uint16_t c1 = rgb6ToRgb5(source[i << resShift]);
+            uint16_t c1 = rgb6ToRgb5(source[i * step]);
             uint16_t c2 = fifo ? fifo[i] : src ? readLsb<uint16_t>(&src[i * 2]) :
                 core->memory.read<uint16_t>(0, base + ((readOffset + i * 2) & 0x1FFFF));
             if (!(c2 & BIT(15))) c2 = 0;
@@ -1276,7 +1268,7 @@ bool Gpu::captureLine(uint32_t cnt, int line, const uint32_t *rawLine, bool dire
         break;
     }}
 
-    if (Settings::highRes3D) noteCapture(cnt, line, width, dst);
+    if (core->gpu3DRenderer.getScale() > 1) noteCapture(cnt, line, width, dst);
     return true;
 }
 

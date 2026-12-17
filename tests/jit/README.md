@@ -90,8 +90,8 @@ way is compared with the first. Options are:
   ring runs low or dry and the emulator catches up, which turns on `ring`; every other frame is taken to fit in its refresh
 - `ringwav=file` to save what `ring` played as a WAV file too, like `wav`
 - `realtime` to run at most 60 frames a second, to watch a run in its window or give a network real time to answer
-- `highres` to draw 3D at twice the resolution, as high-res 3D does with the software renderer; saved screens are then
-  twice as wide and tall
+- `highres` to draw 3D at twice the resolution, or `highres=3` and `highres=4` for 3x and 4x. Saved screens use the selected scale.
+- `scale=frame:factor` to switch resolution after a frame, e.g. `scale=20:3 scale=40:4 scale=60:1`. The first frame at the new scale follows the switch.
 - `threads` to run with the 2D threads drawing behind the emulator, as fast 2D does on the console; their timing varies, so
   runs with it aren't expected to match each other
 - `worker3d` to execute geometry commands on a worker thread, as the console does, instead of as they're taken from the FIFO

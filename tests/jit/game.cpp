@@ -716,7 +716,7 @@ static void writeProfile() {
 int main(int argc, char **argv) {
     if (argc < 5) {
         printf("Usage: game <system files folder> <NDS or GBA ROM, or - for none> <interp|portable|native|clear|set> <frames> [fast] [dsi] [firmware] [press=N] "
-            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [bestates=path:N,...] [from=N] [countfrom=N] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
+            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [bestates=path:N,...] [from=N] [countfrom=N] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres|highres=3|highres=4] [scale=frame:factor] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
         return 2;
     }
     std::string files = argv[1], mode = argv[3];
@@ -724,7 +724,9 @@ int main(int argc, char **argv) {
     int stateSave = -1, stateLoad = -1, from = 0, countFrom = -1, micTone = 0, micAmp = 8000, micFrom = 0, blowFrom = -1, blowTo = -1, frameskip = 0;
     std::string micFile;
     bool fast = false, dsi = false, firmware = false, window = false, wifi = false, realtime = false, input = false;
-    bool threads = false, worker3D = false, stress = false, audio = false, highRes = false;
+    bool threads = false, worker3D = false, stress = false, audio = false;
+    int highRes = 0;
+    std::vector<std::pair<int, int>> scaleChanges;
     bool ring = false;
     std::string beStates; // Where to write the big-endian states, and before which frames
     std::vector<int> beFrames;
@@ -750,7 +752,14 @@ int main(int argc, char **argv) {
         else if (arg == "wifi") wifi = true; // Needs game.sh's --wifi for the real libslirp
         else if (arg == "threads") threads = true; // 2D threads drawing behind the emulator, as the console does
         else if (arg == "worker3d") worker3D = true; // Geometry commands executed on a worker thread, as the console does
-        else if (arg == "highres") highRes = true; // Software 3D at twice the resolution, as high-res 3D draws
+        else if (arg.rfind("scale=", 0) == 0) {
+            int frame, scale;
+            if (sscanf(arg.c_str() + 6, "%d:%d", &frame, &scale) != 2 || frame < 0 || scale < 1 || scale > 4)
+                fatal("expected scale=frame:factor with a factor from 1 through 4");
+            scaleChanges.emplace_back(frame, scale);
+        }
+        else if (arg == "highres") highRes = 1;
+        else if (arg == "highres=3" || arg == "highres=4") highRes = arg.back() - '1';
         else if (arg == "audio") audio = true; // Mix the sound, and print a hash of it after the memory
         else if (arg == "vramstress") stress = true; // Only run the VRAM test, see vramStress
         else if (arg == "selftest") Jit::testing = true; // Compiled code checks every instruction, as the console self-test
@@ -1010,11 +1019,10 @@ int main(int argc, char **argv) {
     };
 
     // Print a line per frame that the runs can be compared by
-    static uint32_t frame[256 * 192 * 2 * 4];
+    static uint32_t frame[256 * 192 * 2 * 16];
     auto savePpm = [](const std::string &path) {
         FILE *out = fopen(path.c_str(), "wb");
-        // High-res 3D makes frames twice as wide and tall
-        int scale = Settings::highRes3D ? 2 : 1;
+        int scale = Settings::scale3D();
         fprintf(out, "P6\n%d %d\n255\n", 256 * scale, 384 * scale);
         for (int p = 0; p < 256 * 384 * scale * scale; p++) {
             uint8_t rgb[3] = { uint8_t(frame[p]), uint8_t(frame[p] >> 8), uint8_t(frame[p] >> 16) };
@@ -1165,8 +1173,15 @@ int main(int argc, char **argv) {
             else playRefresh();
         }
         if (realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(int64_t(i + 1) * 1000000 / 60));
+        for (auto change : scaleChanges) {
+            if (change.first != i || change.second == core->gpu3DRenderer.getScale()) continue;
+            Settings::highRes3D = change.second - 1;
+            core->gpu.changeScale3D(change.second);
+            if (core->gpu3DRenderer.getScale() != change.second || core->gpu.getFrame(frame, false))
+                fatal("resolution change failed to discard the previous frame at %d", i);
+        }
         if (core->gpu.getFrame(frame, false)) {
-            last = hashWords(frame, 256 * 192 * 2);
+            last = hashWords(frame, 256 * 192 * 2 * Settings::scale3D() * Settings::scale3D());
             if (window) windowShow(frame);
         }
         if (shots && !ppm.empty() && i % shots == 0) savePpm(ppm + "." + std::to_string(i) + ".ppm");

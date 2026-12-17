@@ -130,6 +130,8 @@ bool ConsoleUI::drawSharp;
 bool ConsoleUI::drawGrid;
 bool ConsoleUI::changed;
 bool ConsoleUI::blankScreens;
+// The emulator thread hands the UI a frame boundary for a pending resolution change.
+static std::atomic<bool> resizeReady{false};
 ScreenLayout *ConsoleUI::gamepadLayout;
 
 std::thread *ConsoleUI::coreThread;
@@ -555,15 +557,31 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
     int stateHotkey = -1; // A hotkey that saves or loads a state, done once a frame with its notice is shown
 
     while (running) {
+        if (resizeReady.load()) {
+            std::lock_guard<std::mutex> guard(mutex);
+            int scale = Settings::scale3D();
+            if (resizeScreens(scale)) {
+                core->gpu.changeScale3D(scale);
+                blankScreens = true;
+            }
+            else {
+                Settings::highRes3D = core->gpu3DRenderer.getScale() - 1;
+                Settings::save();
+                showNotice("Not enough memory to change 3D resolution", 3000);
+            }
+            resizeReady.store(false);
+            cond.notify_all();
+        }
         updateLayout(touchLayout);
 
         // Update the framebuffer and start rendering
         // On Wii U, frames always come at native size, and the GPU builds the DS screens from them, converting their
-        // colors, at twice the size with high-res 3D, drawing it over them, else at the DS's size; it builds the
+        // colors, at the selected 3D resolution, drawing it over them, else at the DS's size; it builds the
         // cropped GBA screen the same way, at its own size. Ghosting averages frames with the last ones
-        bool hiRes3D = Settings::highRes3D && !gbaMode;
+        int scale3D = core->gpu3DRenderer.getScale();
+        bool hiRes3D = scale3D > 1 && !gbaMode;
         bool compose = !gbaMode;
-        bool composeHigh = Settings::highRes3D;
+        bool composeHigh = scale3D > 1;
 #ifdef FRAME_CAPTURE
         bool composeGba = false; // Captures record the GBA frames the CPU converted
 #else
@@ -653,7 +671,11 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
                 memcpy(capture->ui, framebuffer, sizeof(capture->ui));
                 capture->uiFrame = uiFrame;
                 if (hiRes) {
-                    memcpy(capture->hiRes3D, hiRes, sizeof(capture->hiRes3D));
+                    // The debug capture format stores a 2x layer regardless of the selected scale.
+                    if (scale3D == 2) memcpy(capture->hiRes3D, hiRes, sizeof(capture->hiRes3D));
+                    else for (int y = 0; y < 384; y++)
+                        for (int x = 0; x < 512; x++)
+                            capture->hiRes3D[y * 512 + x] = hiRes[(y * scale3D / 2) * 256 * scale3D + x * scale3D / 2];
                     capture->hiResScreens = screens3D;
                     capture->hiResShift = shift3D;
                 }
@@ -836,8 +858,8 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
         else { // DS mode
             // Draw the DS screens, or the ones built from them, with the last ones for ghosting, in black with the lid closed
             uint32_t color = core->input.getLid() ? 0xFF000000 : 0xFFFFFFFF;
-            int width = screensComposed ? (composedHigh ? 512 : 256) : (256 << shift);
-            int height = screensComposed ? (composedHigh ? 384 : 192) : (192 << shift);
+            int width = screensComposed ? (composedHigh ? 256 * scale3D : 256) : (256 << shift);
+            int height = screensComposed ? (composedHigh ? 192 * scale3D : 192) : (192 << shift);
             if (showTop) {
                 drawLastScreen = screensComposed ? (ghost ? composedLast[0] : nullptr) : lastTopTexture;
                 drawTexture(screensComposed ? composed[0] : topTexture, 0, 0, width, height, layout.topX, layout.topY,
@@ -2530,6 +2552,7 @@ void ConsoleUI::settingsMenu() {
     const std::vector<std::string> aspect = { "Default", "16:10", "16:9", "18:9" };
     std::vector<std::string> frame = { "Off" };
     frame.insert(frame.end(), ScreenFrame::colorNames, ScreenFrame::colorNames + ScreenFrame::COLOR_COUNT);
+    const std::vector<std::string> resolution = { "Off", "2x", "3x", "4x" };
     const std::vector<std::string> antiAlias = { "DS-Style", "Multisample", "Off" };
     const std::vector<std::string> romIn = { "Off", "On", "Streaming" };
     const std::vector<std::string> dsiMode = { "Off", "On (Slower)" };
@@ -2542,6 +2565,7 @@ void ConsoleUI::settingsMenu() {
     const std::vector<std::string> sunlight = { "0 (Dark)", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10 (Bright)" };
     if (Settings::slot2Device >= (int)accessory.size()) Settings::slot2Device = 0;
     Settings::sunlight = std::min(10, std::max(0, Settings::sunlight));
+    Settings::highRes3D = Settings::scale3D() - 1;
     if (Settings::gpuAntiAlias >= (int)antiAlias.size()) Settings::gpuAntiAlias = 0;
 
     // Define names for the bindable inputs
@@ -2620,7 +2644,7 @@ void ConsoleUI::settingsMenu() {
                 add("Threaded 3D", Settings::threaded3D, threads);
             }
             add("Fast 2D Threads", Settings::fast2D, toggle);
-            add("High-Resolution 3D", Settings::highRes3D, toggle);
+            add("High-Resolution 3D", Settings::highRes3D, resolution);
             add("GPU 3D Anti-Aliasing", Settings::gpuAntiAlias, antiAlias);
             add("Simulate Ghosting", Settings::screenGhost, toggle);
             break;
@@ -2957,7 +2981,8 @@ StateImage ConsoleUI::captureScreens() {
 
     // The GPU can have written these frames, so drop any of them the CPU's cache has from before
     if (packed) DCFlushRange(packed, 256 * height * sizeof(uint32_t));
-    if (hiRes) DCFlushRange(hiRes, 512 * 384 * sizeof(uint32_t));
+    int scale3D = core->gpu3DRenderer.getScale();
+    if (hiRes) DCFlushRange(hiRes, 256 * 192 * scale3D * scale3D * sizeof(uint32_t));
 
     auto pixel = [&](int x, int y) -> uint32_t {
         // Get a pixel with red in the low byte, converting packed ones like the screen shaders do
@@ -2966,7 +2991,7 @@ StateImage ConsoleUI::captureScreens() {
         if (gbaMode) return Gpu::rgb5ToRgb8(value);
         int src = x + hiResShift;
         if (hiRes && (hiResScreens & (1 << (y / 192))) && (value & BIT(26)) && src >= 0 && src < 256) {
-            uint32_t value2 = hiRes[(y % 192) * 2 * 512 + src * 2];
+            uint32_t value2 = hiRes[((y % 192) * 256 * scale3D + src) * scale3D];
             if (value2 & 0xFC0000) value = value2;
         }
         return Gpu::rgb6ToRgb8(value);
@@ -3777,7 +3802,8 @@ void ConsoleUI::jitSelfTest() {
     }
 
     // Compare CPU and scheduler state every time the cores stop, and the screens of every drawn frame
-    static uint32_t frameA[256 * 192 * 8], frameB[256 * 192 * 8];
+    cores[0]->gpu.frontendUpscale = cores[1]->gpu.frontendUpscale = 0;
+    static uint32_t frameA[256 * 192 * 2], frameB[256 * 192 * 2];
     const int targetFrames = 15000;
     std::string result;
     double timeA = 0, timeB = 0;
@@ -4041,6 +4067,7 @@ bool ConsoleUI::createCore() {
         }
         core = nullptr;
         dropGpu3DTextures();
+        if (!resizeScreens(Settings::scale3D())) throw ERROR_MEMORY;
         Cartridge::dropKeptRoms(ndsPath, gbaPath);
         Cartridge::ramFallback.store(false);
 
@@ -4211,7 +4238,8 @@ void ConsoleUI::stopCore() {
     if (running) {
         std::lock_guard<std::mutex> guard(mutex);
         running = false;
-        cond.notify_one();
+        resizeReady.store(false);
+        cond.notify_all();
     }
     else return;
 
@@ -4239,9 +4267,19 @@ void ConsoleUI::runCore() {
 #ifdef FRAME_LOG
     FrameLog::emulatorStarted();
 #endif
+    bool resize = !core->gbaMode && core->gpu3DRenderer.getScale() != Settings::scale3D();
     while (running) {
         core->runCore();
         if (core->frameEnded.exchange(false)) {
+            // A pause can happen mid-scanline. Finish the frame at the old scale, then
+            // let the UI replace its GX2 targets while both 2D engines are idle.
+            if (resize && core->gpu.readVCount() == 192) {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (!running) break;
+                resizeReady.store(true);
+                cond.wait(lock, [] { return !resizeReady.load(); });
+                resize = false;
+            }
 #ifdef STATE_DEBUG
             debugFrameEnd(core);
 #endif

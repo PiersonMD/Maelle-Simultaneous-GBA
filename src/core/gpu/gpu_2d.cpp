@@ -614,7 +614,7 @@ FORCE_INLINE void Gpu2D::drawObjPixel(int, int x, uint32_t pixel, int8_t priorit
     }
 }
 
-template <bool windows, bool is3D, bool topOnly> void Gpu2D::insertBgLine(int bg, const uint32_t *pixels, int width, int shift) {
+template <bool windows, bool is3D, bool topOnly> void Gpu2D::insertBgLine(int bg, const uint32_t *pixels, int width, int step) {
     // Draw a line of background pixels to the 2 layers, keeping the layer settings and arrays in registers
     // Transparent pixels are 0, or have no alpha for 3D
     // If blending can't read the second layer, only the topmost one is kept
@@ -624,7 +624,7 @@ template <bool windows, bool is3D, bool topOnly> void Gpu2D::insertBgLine(int bg
     int8_t *blend0 = blendBits[0], *blend1 = blendBits[1];
     const uint8_t *masks = winMasks;
     for (int x = 0; x < width; x++) {
-        uint32_t pixel = pixels[x << shift];
+        uint32_t pixel = pixels[x * step];
         if (is3D ? !(pixel & 0xFC0000) : !pixel) continue;
 
         // Skip the pixel if it's in the bounds of a window that has its layer disabled
@@ -656,22 +656,22 @@ template <bool windows, bool is3D, bool topOnly> void Gpu2D::insertBgLine(int bg
     }
 }
 
-template <bool is3D> void Gpu2D::drawBgLine(int bg, const uint32_t *pixels, int width, int shift) {
+template <bool is3D> void Gpu2D::drawBgLine(int bg, const uint32_t *pixels, int width, int step) {
     // Draw a line of background pixels, with window checks only if windows are enabled
     // The second layer is only read by blending when a second target is enabled
     bool topOnly = !(bldCnt & 0x3F00);
     if (dispCnt & 0xE000)
-        topOnly ? insertBgLine<true, is3D, true>(bg, pixels, width, shift) : insertBgLine<true, is3D, false>(bg, pixels, width, shift);
+        topOnly ? insertBgLine<true, is3D, true>(bg, pixels, width, step) : insertBgLine<true, is3D, false>(bg, pixels, width, step);
     else
-        topOnly ? insertBgLine<false, is3D, true>(bg, pixels, width, shift) : insertBgLine<false, is3D, false>(bg, pixels, width, shift);
+        topOnly ? insertBgLine<false, is3D, true>(bg, pixels, width, step) : insertBgLine<false, is3D, false>(bg, pixels, width, step);
 }
 
 template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
     // If 3D is enabled, override BG0 in text mode
     if (!gbaMode && bg == 0 && (dispCnt & BIT(3))) {
-        // In high-res 3D mode, the line can skip every other pixel
-        int shift;
-        uint32_t *pixels = core->gpu3DRenderer.getNativeLine(line, shift);
+        // In high-res 3D mode, the line can sample one pixel per DS column
+        int step;
+        uint32_t *pixels = core->gpu3DRenderer.getNativeLine(line, step);
 
         // The high-res frame is moved by the first scroll the frame's 3D lines have, as a signed offset; that's all
         // pixels can come from, since the rest of the 9-bit range is outside the 3D layer
@@ -685,7 +685,7 @@ template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
             nativeLine3D = true;
         }
         if (!scroll) {
-            drawBgLine<true>(bg, pixels, 256, shift);
+            drawBgLine<true>(bg, pixels, 256, step);
             return;
         }
 
@@ -695,9 +695,9 @@ template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
         uint32_t scrolled[256];
         for (int x = 0; x < 256; x++) {
             int src = (x + scroll) & 0x1FF;
-            scrolled[x] = (src < 256) ? pixels[src << shift] : 0;
+            scrolled[x] = (src < 256) ? pixels[src * step] : 0;
         }
-        drawBgLine<true>(bg, scrolled, 256, 0);
+        drawBgLine<true>(bg, scrolled, 256, 1);
         return;
     }
 
@@ -789,7 +789,7 @@ template <bool gbaMode> void Gpu2D::drawText(int bg, int line) {
     }
 
     // Draw the decoded line
-    drawBgLine<false>(bg, &pixels[8], gbaMode ? 240 : 256, 0);
+    drawBgLine<false>(bg, &pixels[8], gbaMode ? 240 : 256, 1);
 }
 
 template <bool gbaMode> void Gpu2D::drawAffine(int bg, int line) {

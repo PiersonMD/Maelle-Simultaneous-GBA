@@ -128,11 +128,11 @@ public:
     static uint32_t *packedData; // The packed frame taken from the core, which the screen textures use, or null
     static uint32_t *gbaPackedData; // The same for the cropped GBA screen, whose frame has 15-bit colors
 
-    // The GPU builds the screens at twice the size once for each new frame into textures of their own, keeping the last
+    // The GPU builds the screens at the selected 3D resolution once for each new frame into textures of their own, keeping the last
     // ones, and the UI draws those, averaged with the last ones for ghosting
     static void *composed[2], *composedLast[2];
     static bool screensComposed; // Whether the screens being drawn are those
-    static bool composedHigh; // Whether the last screens built are at twice the size, or else at the DS's
+    static bool composedHigh; // Whether the last screens built are at the selected 3D resolution, or else at the DS's
     static void composeScreens(void *top, void *bottom, void *hiRes, int hiResScreens, int hiResShift, bool packed, bool high,
         void *hiResCapture, int hiResCaptureShift, void *captureSource);
     static void composeGbaScreen(void *gba, bool packed);
@@ -178,6 +178,7 @@ public:
     static void destroyTexture(void *texture);
     static void releaseTexture(void *texture);
     static void drawFrames(void *tv, void *gamepad);
+    static bool resizeScreens(int scale);
     static void *createHiResTexture(uint32_t *data, bool flush = true);
     static void *createPackedTexture(uint32_t *data, int width, int height, bool flush = true);
     static void destroyHiResTexture(void *texture);

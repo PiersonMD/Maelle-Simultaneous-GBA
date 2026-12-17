@@ -66,8 +66,8 @@ public:
     void finishHardwareFrame();
     void finishTextureReads();
     uint32_t *getLine(int line);
-    uint32_t *getNativeLine(int line, int &shift);
-    bool hasFrame() { return (hardwareFrame && hardwareBuffer) || framebuffer; }
+    uint32_t *getNativeLine(int line, int &step);
+    bool hasFrame() { return (hardwareFrame && hardwareBuffer) || softwareBuffers; }
 
     uint16_t readDisp3DCnt() { return disp3DCnt | (ramOverflow.load() << 13); }
     void setRamOverflow() { ramOverflow.store(1); }
@@ -75,7 +75,8 @@ public:
     // For hardware renderers, which get the frame's state and textures here and write scanlines back
     static Gpu3DHardware *hardware;
     Core *getCore() { return core; }
-    bool getResShift() { return resShift; }
+    void changeScale(int newScale);
+    int getScale() const { return scale; }
     uint32_t getClearColor() { return clearColor; }
     uint16_t getClearDepth() { return clearDepth; }
     uint16_t getClearImageOffset() { return clearImageOffset; }
@@ -86,12 +87,12 @@ public:
     uint8_t getFogTable(int index) { return fogTable[index]; }
     uint8_t getAlphaTestRef() { return alphaTestRef; }
     uint64_t hashTexture(_Polygon *polygon, bool palette, std::vector<uint16_t> &bases);
-    bool textureBounds(_Polygon *polygon, int shift, int32_t bounds[4]);
+    bool textureBounds(_Polygon *polygon, int scale, int32_t bounds[4]);
     void prepareSoftware();
     void getSpan(int line, int polygonIndex, Span &span);
     void decodePaletteTable(_Polygon *polygon, uint32_t *table);
     void decodeTexture(_Polygon *polygon, uint32_t *out, int pitch, const uint32_t *table = nullptr);
-    uint32_t *hardwareLine(int line) { return allocBuffers() ? &framebuffer[0][line * 256 * 2] : nullptr; }
+    uint32_t *hardwareLine(int line) { return allocBuffers() ? &framebuffer[0][line * stride] : nullptr; }
     void setHardwareBuffer(uint32_t *buffer) { hardwareBuffer = buffer; }
     void setHardwareNative(uint32_t *buffer) { hardwareNative = buffer; }
     uint32_t *getHardwareCopy() { return hardwareCopy; }
@@ -126,10 +127,13 @@ private:
     friend struct LinearStepper;
     Core *core;
 
-    bool resShift = false;
+    // Changed only while paused at V-blank.
+    int scale;
+    int stride;
+    void releaseBuffers();
     bool hardwareFrame = false; // Whether the current frame is being rendered by the hardware renderer
-    int hardwareLines = 192; // How many scanlines the hardware frame has, which doubles in high-res
-    uint32_t *hardwareBuffer = nullptr; // Where a hardware renderer leaves its frames instead, with lines 512 apart
+    int hardwareLines = 192; // How many scanlines the hardware frame has, including scaled rows
+    uint32_t *hardwareBuffer = nullptr; // Where a hardware renderer leaves its frames instead, with rows stride pixels apart
     uint32_t *hardwareNative = nullptr; // Where it also leaves high-res frames at the DS's resolution, with lines 256 apart
     uint32_t *hardwareCopy = nullptr; // Where a hardware renderer also copies high-res frames for the frontend
     std::atomic<int> hardwareCopyState{0}; // Whether the current frame is being copied there (1) or was (2)
@@ -138,37 +142,28 @@ private:
 
     // Get where a finished scanline is, which can be in the hardware renderer's own buffer
     uint32_t *lineData(int line) {
-        if (hardwareFrame && hardwareBuffer) return &hardwareBuffer[line * 256 * 2];
-        return framebuffer ? &framebuffer[0][line * 256 * 2] : blankLine;
+        if (hardwareFrame && hardwareBuffer) return &hardwareBuffer[line * stride];
+        return softwareBuffers ? &framebuffer[0][line * stride] : blankLine;
     }
-    // Each layer is padded by 512 bytes, since the layers' sizes are a multiple of the cache's way size, which would
-    // make the same pixel in all of them compete for the same cache set
-    static const int LAYER_SIZE = 256 * 192 * 4 + 128;
-    // The software renderer's buffers are only allocated once it's used, since the hardware renderer doesn't need them
-    struct SoftwareBuffers {
-        uint32_t framebuffer[2][LAYER_SIZE];
-        int32_t depthBuffer[2][LAYER_SIZE];
-        uint32_t attribBuffer[2][LAYER_SIZE];
-        uint8_t stencilBuffer[256 * 192 * 4];
-    };
-    SoftwareBuffers *softwareBuffers = nullptr;
-    uint32_t (*framebuffer)[LAYER_SIZE] = nullptr;
-    int32_t (*depthBuffer)[LAYER_SIZE] = nullptr;
-    uint32_t (*attribBuffer)[LAYER_SIZE] = nullptr;
+    // Allocate the software layers lazily at the game's resolution.
+    uint32_t *softwareBuffers = nullptr;
+    uint32_t *framebuffer[2] = {};
+    int32_t *depthBuffer[2] = {};
+    uint32_t *attribBuffer[2] = {};
     uint8_t *stencilBuffer = nullptr;
-    static uint32_t blankLine[256 * 2]; // Returned for scanlines before any buffers exist, as transparent pixels
+    static uint32_t blankLine[256 * 4]; // Returned for scanlines before any buffers exist, as transparent pixels
     bool allocBuffers();
-    bool stencilClear[256 * 2] = {};
+    bool stencilClear[256 * 4] = {};
 
     int polygonTop[2048] = {};
     int polygonBot[2048] = {};
     int32_t polygonTexBounds[2048][4] = {};
     std::vector<uint16_t> linePolygons;
-    int lineStarts[192 * 2 + 1] = {};
+    int lineStarts[192 * 4 + 1] = {};
 
     uint8_t activeThreads = 0;
     std::vector<WorkerThread*> threads;
-    Atomic32<int> ready[192 * 2];
+    Atomic32<int> ready[192 * 4];
 
     uint16_t disp3DCnt = 0;
     Atomic32<int> ramOverflow{0}; // Set by the geometry worker when it runs on another thread

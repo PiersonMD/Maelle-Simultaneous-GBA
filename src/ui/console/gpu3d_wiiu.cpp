@@ -258,9 +258,34 @@ static int fanScores(int size, PolygonFloats &p, float (&score)[10]) {
     return best;
 }
 
-class Gpu3DWiiU: public Gpu3DHardware {
+// Build replacement targets separately so a failed allocation leaves the game playable.
+struct RenderTargets {
+    GX2ColorBuffer colorBuffer{};
+    GX2ColorBuffer attribBuffer; // Per-pixel attributes of solid polygons, for edge marking and fog
+    GX2Texture attribTexture; // The attributes again, for the edge marking pass to read
+    GX2ColorBuffer attribCompact; // The attributes in 16 bits each, which is faster when edge marking doesn't need more
+    GX2Texture attribCompactTexture;
+    GX2Texture colorTexture; // The colors again, for the anti-aliasing pass to read
+    // The same textures covering only the top-left area that native frames use, so passes reading neighbors past the
+    // frame's right and bottom edges get its last pixels, like high-res frames get theirs, not what's left beyond them
+    GX2Texture attribTextureNative, attribCompactTextureNative, colorTextureNative;
+    GX2ColorBuffer packedBuffer; // The finished frame as the 2D engine's 3D pixels, so the CPU only copies it
+    GX2Texture packedTexture; // The packed frame again, for copying high-res frames down
+    GX2ColorBuffer nativeBuffer; // High-res frames' packed pixels that the CPU reads, at the DS's resolution
+    GX2DepthBuffer depthBuffer;
+
+    bool allocate(int scale);
+    void release() {
+        for (auto *surface : { &colorBuffer.surface, &attribBuffer.surface, &attribCompact.surface,
+                &packedBuffer.surface, &nativeBuffer.surface, &depthBuffer.surface })
+            if (surface->image) MEMFreeToDefaultHeap(surface->image);
+    }
+};
+
+class Gpu3DWiiU: public Gpu3DHardware, private RenderTargets {
 public:
     bool init();
+    bool resize(int scale);
     bool initMultisampling();
     void render(Gpu3DRenderer *renderer) override;
 
@@ -290,18 +315,6 @@ private:
     WHBGfxShaderGroup rowGroup; // The vertex shader that makes quads from row records, used with the other pixel shaders
     GX2Sampler samplers[9];
     GX2ContextState *state = nullptr;
-    GX2ColorBuffer colorBuffer;
-    GX2ColorBuffer attribBuffer; // Per-pixel attributes of solid polygons, for edge marking and fog
-    GX2Texture attribTexture; // The attributes again, for the edge marking pass to read
-    GX2ColorBuffer attribCompact; // The attributes in 16 bits each, which is faster when edge marking doesn't need more
-    GX2Texture attribCompactTexture;
-    GX2Texture colorTexture; // The colors again, for the anti-aliasing pass to read
-    // The same textures covering only the top-left quarter that native frames use, so passes reading neighbors past the
-    // frame's right and bottom edges get its last pixels, like high-res frames get theirs, not what's left beyond them
-    GX2Texture attribTextureNative, attribCompactTextureNative, colorTextureNative;
-    GX2ColorBuffer packedBuffer; // The finished frame as the 2D engine's 3D pixels, so the CPU only copies it
-    GX2Texture packedTexture; // The packed frame again, for copying high-res frames down
-    GX2ColorBuffer nativeBuffer; // High-res frames' packed pixels that the CPU reads, at the DS's resolution
     GX2Texture edgeTexture; // The 8 edge colors, with how much they're blended in as alpha
     GX2Texture toonTexture; // The 32 toon colors, for toon and highlight shading
     GX2Texture clearColorTexture, clearDepthTexture; // The rear-plane bitmap's colors, and its depths and fog flags
@@ -310,11 +323,10 @@ private:
     GX2Texture whiteTexture; // A white texel, for toon and highlight polygons without a texture
     GX2Texture fogTexture; // The fog density for each depth / 0x200, from 0 to 128
     uint8_t fogSettings[35] = {}; // The fog table, offset and shift the densities were made from
-    GX2DepthBuffer depthBuffer;
-    GX2ColorBuffer msaaColor; // Multisampled buffers, which anti-aliasing draws the polygons into and averages down
-    GX2ColorBuffer msaaAttribs; // Never kept, but render targets drawn together have to be multisampled alike
-    GX2DepthBuffer msaaDepth;
-    GX2Surface resolved; // The averaged colors, before they're copied to the linear color buffer
+    GX2ColorBuffer msaaColor{}; // Multisampled buffers, which anti-aliasing draws the polygons into and averages down
+    GX2ColorBuffer msaaAttribs{}; // Never kept, but render targets drawn together have to be multisampled alike
+    GX2DepthBuffer msaaDepth{};
+    GX2Surface resolved{}; // The averaged colors, before they're copied to the linear color buffer
     int msaaState = 0; // 0 until the multisampled buffers are first needed, then 1 if they were made or -1 if not
     GpuVertex *vertices = nullptr;
     RowRecord *rowRecords = nullptr;
@@ -470,6 +482,139 @@ bool Gpu3DWiiU::init() {
         GX2InitSamplerClamping(&samplers[i], modes[i % 3], modes[i / 3], GX2_TEX_CLAMP_MODE_CLAMP);
     }
 
+    if (!resize(2)) return false;
+
+    // Create the toon color texture and a white one, which are small textures like the edge colors
+    auto smallTexture = [](GX2Texture &texture, uint32_t width, uint32_t height = 1,
+            GX2SurfaceFormat format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, uint32_t compMap = 0x00010203) {
+        memset(&texture, 0, sizeof(texture));
+        texture.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+        texture.surface.width = width;
+        texture.surface.height = height;
+        texture.surface.depth = 1;
+        texture.surface.mipLevels = 1;
+        texture.surface.format = format;
+        texture.surface.aa = GX2_AA_MODE1X;
+        texture.surface.use = GX2_SURFACE_USE_TEXTURE;
+        texture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+        texture.viewNumSlices = 1;
+        texture.compMap = compMap;
+        GX2CalcSurfaceSizeAndAlignment(&texture.surface);
+        GX2InitTextureRegs(&texture);
+        texture.surface.image = MEMAllocFromDefaultHeapEx(texture.surface.imageSize, texture.surface.alignment);
+        return texture.surface.image != nullptr;
+    };
+    if (!smallTexture(toonTexture, 32) || !smallTexture(whiteTexture, 1)) return false;
+
+    // Create textures for the rear-plane bitmap, which has 256x256 colors, and depths with fog flags
+    if (!smallTexture(clearColorTexture, 256, 256) ||
+            !smallTexture(clearDepthTexture, 256, 256, GX2_SURFACE_FORMAT_FLOAT_R32_G32, 0x00010405))
+        return false;
+    *(uint32_t*)whiteTexture.surface.image = 0xFFFFFFFF;
+    DCFlushRange(whiteTexture.surface.image, whiteTexture.surface.imageSize);
+
+    // Create the edge color texture
+    memset(&edgeTexture, 0, sizeof(edgeTexture));
+    edgeTexture.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    edgeTexture.surface.width = 8;
+    edgeTexture.surface.height = 1;
+    edgeTexture.surface.depth = 1;
+    edgeTexture.surface.mipLevels = 1;
+    edgeTexture.surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    edgeTexture.surface.aa = GX2_AA_MODE1X;
+    edgeTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
+    edgeTexture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    edgeTexture.viewNumSlices = 1;
+    edgeTexture.compMap = 0x00010203;
+    GX2CalcSurfaceSizeAndAlignment(&edgeTexture.surface);
+    GX2InitTextureRegs(&edgeTexture);
+    edgeTexture.surface.image = MEMAllocFromDefaultHeapEx(edgeTexture.surface.imageSize, edgeTexture.surface.alignment);
+
+    // Create the fog density texture, with an entry for each of the 0x8000 depth steps
+    memset(&fogTexture, 0, sizeof(fogTexture));
+    fogTexture.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    fogTexture.surface.width = 256;
+    fogTexture.surface.height = 128;
+    fogTexture.surface.depth = 1;
+    fogTexture.surface.mipLevels = 1;
+    fogTexture.surface.format = GX2_SURFACE_FORMAT_UNORM_R8;
+    fogTexture.surface.aa = GX2_AA_MODE1X;
+    fogTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
+    fogTexture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    fogTexture.viewNumSlices = 1;
+    fogTexture.compMap = 0x00040405;
+    GX2CalcSurfaceSizeAndAlignment(&fogTexture.surface);
+    GX2InitTextureRegs(&fogTexture);
+    fogTexture.surface.image = MEMAllocFromDefaultHeapEx(fogTexture.surface.imageSize, fogTexture.surface.alignment);
+    fogSettings[34] = 0xFF; // Not a valid shift, so the densities are made the first time
+
+    // Allocate the vertex buffer and a context state of its own, so the UI's state isn't disturbed
+    // There's room for a screen-sized quad at the end, for edge marking, fog, and clearing shadow marks
+    vertices = (GpuVertex*)MEMAllocFromDefaultHeapEx((MAX_VERTICES + 6) * sizeof(GpuVertex), GX2_VERTEX_BUFFER_ALIGNMENT);
+    rowRecords = (RowRecord*)MEMAllocFromDefaultHeapEx(MAX_ROW_QUADS * sizeof(RowRecord), GX2_VERTEX_BUFFER_ALIGNMENT);
+    rowCorners = (float(*)[4])MEMAllocFromDefaultHeapEx(4 * sizeof(float[4]), GX2_VERTEX_BUFFER_ALIGNMENT);
+    if (!vertices || !rowRecords || !rowCorners) return false;
+    // Going around the quad from the top left, like the vertices of quads drawn from vertices
+    static const float corners[4][4] = { { 0, 0, 0, 0 }, { 0, 1, 0, 0 }, { 1, 1, 0, 0 }, { 1, 0, 0, 0 } };
+    memcpy(rowCorners, corners, sizeof(corners));
+    DCFlushRange(rowCorners, sizeof(corners));
+    edgeIndices = (uint16_t*)MEMAllocFromDefaultHeapEx(MAX_EDGE_INDICES * sizeof(uint16_t), GX2_INDEX_BUFFER_ALIGNMENT);
+    if (!edgeIndices) return false;
+    state = (GX2ContextState*)MEMAllocFromDefaultHeapEx(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
+    if (!colorBuffer.surface.image || !attribBuffer.surface.image || !attribCompact.surface.image || !edgeTexture.surface.image || !fogTexture.surface.image ||
+            !packedBuffer.surface.image || !nativeBuffer.surface.image ||
+            !depthBuffer.surface.image || !vertices || !state)
+        return false;
+    GX2SetupContextStateEx(state, TRUE);
+
+    // Render on a thread on the UI's core, which has to be the one that uses GX2, with priority over the UI
+    busy.store(false);
+    return WorkerThread::createThread(threadEntry, (void*)this, 0x10000, OSGetThreadPriority(OSGetCurrentThread()) - 1,
+        OS_THREAD_ATTRIB_AFFINITY_CPU2) != nullptr;
+}
+
+int Gpu3DWiiU::threadEntry(int, void *argv) {
+#if defined(PROFILE_EMU) && defined(HEARTBEAT)
+    FrameTrace::startRenderer();
+#endif
+    ((Gpu3DWiiU*)argv)->run();
+#if defined(PROFILE_EMU) && defined(HEARTBEAT)
+    FrameTrace::stopRenderer();
+#endif
+    return 0;
+}
+
+bool Gpu3DWiiU::resize(int scale) {
+    scale = std::max(2, scale);
+    if (colorBuffer.surface.width) {
+        while (busy.load()) std::this_thread::yield();
+        if (colorBuffer.surface.width == unsigned(256 * scale)) return true;
+    }
+
+    RenderTargets next{};
+    if (!next.allocate(scale)) {
+        next.release();
+        return false;
+    }
+    if (colorBuffer.surface.width) {
+        GX2DrawDone();
+        release();
+        for (auto *surface : { &msaaColor.surface, &msaaAttribs.surface, &msaaDepth.surface, &resolved }) {
+            if (surface->image) MEMFreeToDefaultHeap(surface->image);
+            surface->image = nullptr;
+        }
+        for (auto *buffer : { &msaaColor, &msaaAttribs }) {
+            if (buffer->aaBuffer) MEMFreeToDefaultHeap(buffer->aaBuffer);
+            buffer->aaBuffer = nullptr;
+        }
+        msaaState = 0;
+    }
+
+    static_cast<RenderTargets&>(*this) = next;
+    return true;
+}
+
+bool RenderTargets::allocate(int scale) {
     // Create the color buffer, tiled since the GPU draws to tiled surfaces much faster, clears included; dump builds
     // keep the render targets linear so the CPU can read them
 #ifdef GPU_DUMP
@@ -479,8 +624,8 @@ bool Gpu3DWiiU::init() {
 #endif
     memset(&colorBuffer, 0, sizeof(colorBuffer));
     colorBuffer.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-    colorBuffer.surface.width = 512; // Big enough for high-res frames; native ones use the top-left quarter
-    colorBuffer.surface.height = 384;
+    colorBuffer.surface.width = 256 * scale;
+    colorBuffer.surface.height = 192 * scale;
     colorBuffer.surface.depth = 1;
     colorBuffer.surface.mipLevels = 1;
     colorBuffer.surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
@@ -578,74 +723,10 @@ bool Gpu3DWiiU::init() {
     GX2InitColorBufferRegs(&nativeBuffer);
     nativeBuffer.surface.image = MEMAllocFromDefaultHeapEx(nativeBuffer.surface.imageSize, nativeBuffer.surface.alignment);
 
-    // Create the toon color texture and a white one, which are small textures like the edge colors
-    auto smallTexture = [](GX2Texture &texture, uint32_t width, uint32_t height = 1,
-            GX2SurfaceFormat format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, uint32_t compMap = 0x00010203) {
-        memset(&texture, 0, sizeof(texture));
-        texture.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-        texture.surface.width = width;
-        texture.surface.height = height;
-        texture.surface.depth = 1;
-        texture.surface.mipLevels = 1;
-        texture.surface.format = format;
-        texture.surface.aa = GX2_AA_MODE1X;
-        texture.surface.use = GX2_SURFACE_USE_TEXTURE;
-        texture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
-        texture.viewNumSlices = 1;
-        texture.compMap = compMap;
-        GX2CalcSurfaceSizeAndAlignment(&texture.surface);
-        GX2InitTextureRegs(&texture);
-        texture.surface.image = MEMAllocFromDefaultHeapEx(texture.surface.imageSize, texture.surface.alignment);
-        return texture.surface.image != nullptr;
-    };
-    if (!smallTexture(toonTexture, 32) || !smallTexture(whiteTexture, 1)) return false;
-
-    // Create textures for the rear-plane bitmap, which has 256x256 colors, and depths with fog flags
-    if (!smallTexture(clearColorTexture, 256, 256) ||
-            !smallTexture(clearDepthTexture, 256, 256, GX2_SURFACE_FORMAT_FLOAT_R32_G32, 0x00010405))
-        return false;
-    *(uint32_t*)whiteTexture.surface.image = 0xFFFFFFFF;
-    DCFlushRange(whiteTexture.surface.image, whiteTexture.surface.imageSize);
-
-    // Create the edge color texture
-    memset(&edgeTexture, 0, sizeof(edgeTexture));
-    edgeTexture.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-    edgeTexture.surface.width = 8;
-    edgeTexture.surface.height = 1;
-    edgeTexture.surface.depth = 1;
-    edgeTexture.surface.mipLevels = 1;
-    edgeTexture.surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
-    edgeTexture.surface.aa = GX2_AA_MODE1X;
-    edgeTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
-    edgeTexture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
-    edgeTexture.viewNumSlices = 1;
-    edgeTexture.compMap = 0x00010203;
-    GX2CalcSurfaceSizeAndAlignment(&edgeTexture.surface);
-    GX2InitTextureRegs(&edgeTexture);
-    edgeTexture.surface.image = MEMAllocFromDefaultHeapEx(edgeTexture.surface.imageSize, edgeTexture.surface.alignment);
-
-    // Create the fog density texture, with an entry for each of the 0x8000 depth steps
-    memset(&fogTexture, 0, sizeof(fogTexture));
-    fogTexture.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-    fogTexture.surface.width = 256;
-    fogTexture.surface.height = 128;
-    fogTexture.surface.depth = 1;
-    fogTexture.surface.mipLevels = 1;
-    fogTexture.surface.format = GX2_SURFACE_FORMAT_UNORM_R8;
-    fogTexture.surface.aa = GX2_AA_MODE1X;
-    fogTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
-    fogTexture.surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
-    fogTexture.viewNumSlices = 1;
-    fogTexture.compMap = 0x00040405;
-    GX2CalcSurfaceSizeAndAlignment(&fogTexture.surface);
-    GX2InitTextureRegs(&fogTexture);
-    fogTexture.surface.image = MEMAllocFromDefaultHeapEx(fogTexture.surface.imageSize, fogTexture.surface.alignment);
-    fogSettings[34] = 0xFF; // Not a valid shift, so the densities are made the first time
-
     memset(&depthBuffer, 0, sizeof(depthBuffer));
     depthBuffer.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
-    depthBuffer.surface.width = 512;
-    depthBuffer.surface.height = 384;
+    depthBuffer.surface.width = 256 * scale;
+    depthBuffer.surface.height = 192 * scale;
     depthBuffer.surface.depth = 1;
     depthBuffer.surface.mipLevels = 1;
     // The depth is 24-bit fixed point with 8-bit stencil, which matches the DS's Z-buffer precision
@@ -661,40 +742,8 @@ bool Gpu3DWiiU::init() {
     GX2InitDepthBufferRegs(&depthBuffer);
     depthBuffer.surface.image = MEMAllocFromDefaultHeapEx(depthBuffer.surface.imageSize, depthBuffer.surface.alignment);
 
-    // Allocate the vertex buffer and a context state of its own, so the UI's state isn't disturbed
-    // There's room for a screen-sized quad at the end, for edge marking, fog, and clearing shadow marks
-    vertices = (GpuVertex*)MEMAllocFromDefaultHeapEx((MAX_VERTICES + 6) * sizeof(GpuVertex), GX2_VERTEX_BUFFER_ALIGNMENT);
-    rowRecords = (RowRecord*)MEMAllocFromDefaultHeapEx(MAX_ROW_QUADS * sizeof(RowRecord), GX2_VERTEX_BUFFER_ALIGNMENT);
-    rowCorners = (float(*)[4])MEMAllocFromDefaultHeapEx(4 * sizeof(float[4]), GX2_VERTEX_BUFFER_ALIGNMENT);
-    if (!vertices || !rowRecords || !rowCorners) return false;
-    // Going around the quad from the top left, like the vertices of quads drawn from vertices
-    static const float corners[4][4] = { { 0, 0, 0, 0 }, { 0, 1, 0, 0 }, { 1, 1, 0, 0 }, { 1, 0, 0, 0 } };
-    memcpy(rowCorners, corners, sizeof(corners));
-    DCFlushRange(rowCorners, sizeof(corners));
-    edgeIndices = (uint16_t*)MEMAllocFromDefaultHeapEx(MAX_EDGE_INDICES * sizeof(uint16_t), GX2_INDEX_BUFFER_ALIGNMENT);
-    if (!edgeIndices) return false;
-    state = (GX2ContextState*)MEMAllocFromDefaultHeapEx(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
-    if (!colorBuffer.surface.image || !attribBuffer.surface.image || !attribCompact.surface.image || !edgeTexture.surface.image || !fogTexture.surface.image ||
-            !packedBuffer.surface.image || !nativeBuffer.surface.image ||
-            !depthBuffer.surface.image || !vertices || !state)
-        return false;
-    GX2SetupContextStateEx(state, TRUE);
-
-    // Render on a thread on the UI's core, which has to be the one that uses GX2, with priority over the UI
-    busy.store(false);
-    return WorkerThread::createThread(threadEntry, (void*)this, 0x10000, OSGetThreadPriority(OSGetCurrentThread()) - 1,
-        OS_THREAD_ATTRIB_AFFINITY_CPU2) != nullptr;
-}
-
-int Gpu3DWiiU::threadEntry(int, void *argv) {
-#if defined(PROFILE_EMU) && defined(HEARTBEAT)
-    FrameTrace::startRenderer();
-#endif
-    ((Gpu3DWiiU*)argv)->run();
-#if defined(PROFILE_EMU) && defined(HEARTBEAT)
-    FrameTrace::stopRenderer();
-#endif
-    return 0;
+    return colorBuffer.surface.image && attribBuffer.surface.image && attribCompact.surface.image &&
+        packedBuffer.surface.image && nativeBuffer.surface.image && depthBuffer.surface.image;
 }
 
 bool Gpu3DWiiU::initMultisampling() {
@@ -763,7 +812,6 @@ void Gpu3DWiiU::run() {
         job = nullptr;
         lock.unlock();
         renderFrame(renderer);
-        renderer->hardwareReadsDone();
         gpu3dFrames = gpu3dFrames + 1;
         HB_INC(HB_GPU_FRAMES);
         busy.store(false);
@@ -1011,10 +1059,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     frameCount++;
     lastTextureKey = 0;
 
-    // High-res frames are drawn at twice the size, with vertices already at that scale, in the same buffers
-    int shift = renderer->getResShift();
-    int width = 256 << shift, height = 192 << shift;
-    float xScale = 1.0f / (128 << shift), yScale = 1.0f / (96 << shift);
+    int scale3D = renderer->getScale();
+    int width = 256 * scale3D, height = 192 * scale3D;
+    float xScale = 1.0f / (128 * scale3D), yScale = 1.0f / (96 * scale3D);
     freeTextures();
     updated.clear();
     draws.clear();
@@ -1069,9 +1116,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // shaders that write them get the encoding, and the ones that read them get how to undo it
     bool compact = writeAttribs && !gpuEdges && !msaa;
     GX2ColorBuffer &attribTarget1 = compact ? attribCompact : attribBuffer;
-    GX2Texture &attribFull = shift ? attribTexture : attribTextureNative;
-    GX2Texture &colorRead = shift ? colorTexture : colorTextureNative;
-    GX2Texture &attribRead = compact ? (shift ? attribCompactTexture : attribCompactTextureNative) : attribFull;
+    GX2Texture &attribFull = scale3D > 1 ? attribTexture : attribTextureNative;
+    GX2Texture &colorRead = scale3D > 1 ? colorTexture : colorTextureNative;
+    GX2Texture &attribRead = compact ? (scale3D > 1 ? attribCompactTexture : attribCompactTextureNative) : attribFull;
     float attribEncode[8] = { 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     if (compact) {
         attribEncode[0] = 1.0f / 256;
@@ -1838,7 +1885,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
                     // From 0.4 texels a pixel across rows, in either coordinate, to 1.5 texels a native pixel in both
                     float ds = fabsf(bs * cy - cs * by), dt = fabsf(bt * cy - ct * by), area = fabsf(det);
-                    float limit = 1.5f / (1 << shift) * area;
+                    float limit = 1.5f / scale3D * area;
                     sized = std::max(ds, dt) >= 0.4f * area && ds <= limit && dt <= limit;
                 }
 
@@ -1857,13 +1904,13 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 // time too, however many texels a pixel it has. Plasma's lightning in Pokemon Black 2 is drawn with quads
                 // narrowing to a pixel or two at one end, whose triangles were a thin line along the bolt and one with
                 // the texture far from where the DS's rows put it
-                if (shift && flat && slanted && !sized) {
+                if (scale3D > 1 && flat && slanted && !sized) {
                     int left = vertex(0).x, right = left;
                     for (int k = 1; k < polygon->size; k++) {
                         left = std::min<int>(left, vertex(k).x);
                         right = std::max<int>(right, vertex(k).x);
                     }
-                    if (std::max(right - left, bottom - top) >= (8 << shift)) {
+                    if (std::max(right - left, bottom - top) >= (8 * scale3D)) {
                         PolygonFloats pf;
                         for (int k = 0; k < polygon->size; k++) {
                             Vertex &v = vertex(k);
@@ -1899,7 +1946,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // between don't show texels the DS never draws, like the next image in a texture atlas
             int32_t texBounds[4];
             float bounds[4] = { -1e9f, -1e9f, 1e9f, 1e9f };
-            if (textured && renderer->textureBounds(polygon, shift, texBounds))
+            if (textured && renderer->textureBounds(polygon, scale3D, texBounds))
                 for (int b = 0; b < 4; b++) bounds[b] = float(texBounds[b]);
 
             // Convert a polygon vertex for the shaders, with texture coordinates in texels
@@ -1997,7 +2044,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     minY = std::min<int>(minY, v.y);
                     maxY = std::max<int>(maxY, v.y);
                 }
-                large = std::max(maxX - minX, maxY - minY) >= (8 << shift);
+                large = std::max(maxX - minX, maxY - minY) >= (8 * scale3D);
 
                 // A parallelogram with the same W at every corner, whose texture coordinates and colors follow one
                 // mapping across it, has no crease to score: its diagonals' middles are where the DS's rows put them,
@@ -2294,14 +2341,14 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // With anti-aliasing like the DS, the edge pixels at each end of a row get the DS's coverage, which changes
             // linearly across them; it goes in the first edge distance, as the coverage minus half a pixel
             if (strips) {
-                int top = 192 << shift, bottom = 0;
+                int top = 192 * scale3D, bottom = 0;
                 for (int k = 0; k < polygon->size; k++) {
                     top = std::min<int>(top, vertex(k).y);
                     bottom = std::max<int>(bottom, vertex(k).y);
                 }
                 if (top == bottom) bottom++;
                 top = std::max(top, 0);
-                bottom = std::min(bottom, 192 << shift);
+                bottom = std::min(bottom, 192 * scale3D);
                 bool blended = translucent && (disp3DCnt & BIT(3));
                 float w = (vertex(0).w > 0) ? float(vertex(0).w) : 1.0f;
                 int32_t wInt = (vertex(0).w > 0) ? vertex(0).w : 1;
@@ -2312,7 +2359,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     renderer->getSpan(line, i, span);
                     HB_ADD_TICKS(HB_GPU_SPAN_US, hbSpan);
                     int x1 = span.x1, x2 = span.x2, x3 = span.x3, x4 = span.x4;
-                    int left = blended ? x1 : span.x1e, right = std::min<int>(blended ? x4 : span.x4e, 256 << shift);
+                    int left = blended ? x1 : span.x1e, right = std::min<int>(blended ? x4 : span.x4e, 256 * scale3D);
                     if (right <= left) continue;
 
                     // Get the values at a point along the row, as the DS works them out before rounding down
@@ -2467,7 +2514,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 if (FILE *file = openHangReport(message)) {
                     fprintf(file, "multisample %d, edges %d, fog %d, DS anti-aliasing %d, attributes %d, compact %d, "
                         "high-res %d, overlapped %d, alpha cutoff %f\n", msaa, gpuEdges, fog, dsAntiAlias, writeAttribs,
-                        compact, shift, chunked, alphaMin);
+                        compact, scale3D, chunked, alphaMin);
                     for (GpuDraw &draw : draws)
                         fprintf(file, "shader %d texture %ux%u sampler %d translucent %d depthEqual %d depthWrite %d solid %d "
                             "stencil %02X shadow %d clearMask %d split %d rows %d first %u count %u\n", draw.shader,
@@ -2491,7 +2538,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 "3D display control %04X", frameCount, waited, (uint32_t)draws.size(), count, disp3DCnt);
             if (FILE *file = openHangReport(message)) {
                 fprintf(file, "multisample %d, edges %d, fog %d, DS anti-aliasing %d, high-res %d, overlapped %d, "
-                    "textures updated %u, cached %u\n", msaa, gpuEdges, fog, dsAntiAlias, shift, chunked,
+                    "textures updated %u, cached %u\n", msaa, gpuEdges, fog, dsAntiAlias, scale3D, chunked,
                     (uint32_t)updated.size(), (uint32_t)textures.size());
                 for (GpuDraw &draw : draws) {
                     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
@@ -2570,7 +2617,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         hbLap(HB_GPU_PASS_POLY_US);
         Heartbeat::values[HB_GPU_MAIN_DONE_US] += hbUs();
         if (msaa) HB_INC(HB_GPU_MSAA_FRAMES);
-        if (height == 384) HB_INC(HB_GPU_HIRES_FRAMES);
+        if (height > 192) HB_INC(HB_GPU_HIRES_FRAMES);
 #endif
 
         if (edgeCount) {
@@ -2804,13 +2851,16 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
         }
 
-        // Copy high-res frames down to the DS's resolution for the CPU, taking the top-left pixel of each 4
-        native = (height == 384 && nativeBuffer.surface.pitch == 256);
+        // Copy high-res frames down to the DS's resolution for the CPU, taking the top-left sample
+        native = (height > 192 && nativeBuffer.surface.pitch == 256);
         if (native) {
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                 packedBuffer.surface.image, packedBuffer.surface.imageSize);
             GX2SetColorBuffer(&nativeBuffer, GX2_RENDER_TARGET_0);
-            GX2SetViewport(0, 0, 256, 192, 0, 1);
+            // The copy shader subtracts 1/4 of a DS pixel. Offset the viewport so the
+            // sample lands at the center of the first scaled pixel for every resolution.
+            float offset = 0.25f - 0.5f / scale3D;
+            GX2SetViewport(offset, offset, 256, 192, 0, 1);
             GX2SetScissor(0, 0, 256, 192);
             WHBGfxShaderGroup &group = groups[11];
             GX2SetFetchShader(&group.fetchShader);
@@ -2839,7 +2889,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // It's submitted on its own, so the 2D engine can have the frame before it's done, since the UI's copy is only
         // taken at the end of the emulated frame
         copy = renderer->getHardwareCopy();
-        if (copy && height == 384 && !((uintptr_t)copy & (packedBuffer.surface.alignment - 1))) {
+        if (copy && height > 192 && !((uintptr_t)copy & (packedBuffer.surface.alignment - 1))) {
             GX2Surface surface = packedBuffer.surface;
             surface.image = copy;
             DCFlushRange(copy, surface.imageSize);
@@ -2884,7 +2934,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     DCInvalidateRange(packedBuffer.surface.image, packedBuffer.surface.imageSize);
     if (copy)
         renderer->hardwareCopyStarted();
-    bool direct = (packedBuffer.surface.pitch == 512);
+    bool direct = (packedBuffer.surface.pitch == unsigned(256 * std::max(2, scale3D)));
     renderer->setHardwareBuffer(direct ? (uint32_t*)packedBuffer.surface.image : nullptr);
     if (native)
         DCInvalidateRange(nativeBuffer.surface.image, nativeBuffer.surface.imageSize);
@@ -3052,3 +3102,7 @@ void dropGpu3DTextures() {
     if (gpu3DWiiU) gpu3DWiiU->dropTextures();
 }
 
+
+bool resizeGpu3D(int scale) {
+    return !gpu3DWiiU || gpu3DWiiU->resize(scale);
+}

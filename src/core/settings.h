@@ -41,7 +41,8 @@ public:
     static int frameskip;
     static int threaded2D;
     static int threaded3D;
-    static int highRes3D;
+    static int highRes3D; // Resolution index, preserving the original 0 (native) and 1 (2x)
+    static int scale3D() { return unsigned(highRes3D) < 4 ? highRes3D + 1 : 1; }
     static int screenGhost;
     static int emulateAudio;
     static int audio16Bit;
