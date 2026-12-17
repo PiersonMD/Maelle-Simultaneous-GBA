@@ -11,9 +11,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 modes = parser.add_mutually_exclusive_group()
 modes.add_argument('--layers', action='store_true', help='Compare alpha and stencil changes against stock draws')
 modes.add_argument('--race', action='store_true', help='Compare mixed-scene stencil handling during gameplay')
+modes.add_argument('--scales', action='store_true', help='Compare 2x/3x rendering across all AA modes')
 args = parser.parse_args()
 trial = args.layers or args.race
-name = next((mode for mode in ('race', 'layers') if getattr(args, mode)), 'overdraw')
+name = next((mode for mode in ('scales', 'race', 'layers') if getattr(args, mode)), 'overdraw')
 
 root = Path(__file__).resolve().parents[2]
 out = root / 'build-wiiu-benchmark'
@@ -74,6 +75,9 @@ with tempfile.TemporaryDirectory(prefix='maelle-overdraw-') as temp:
     change('console_ui.cpp', ('''    holdFrames = !core->gbaMode && Settings::hardware3D && Gpu3DRenderer::hardware &&
         Settings::gpuAntiAlias == 1 && Settings::scale3D() > 1 && !Settings::frameskip;''', '    holdFrames = false;'))
     change('gpu3d_wiiu.cpp', ('bool preclear = canClearEarly && !Settings::frameskip;', 'bool preclear = false;'))
+    if args.scales:
+        from scale_build import instrument
+        instrument(work, change)
     if args.race:
         change('frame_log.cpp', ('    void renderTime(', '''    void raceStats(uint32_t frame, uint32_t area, uint32_t counts) {
         renderer.add({16, frame, area, counts});

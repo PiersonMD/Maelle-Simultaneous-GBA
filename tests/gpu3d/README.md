@@ -108,3 +108,35 @@ Type 16 entries precede renderer timings and give the frame sequence, projected 
 of a screen excluding masks, and three 10-bit skip counts. The analyzer rejects mismatched comparisons, reports
 coverage by path and pairs nearby frames of similar load. These pairs are approximate. Only the native and 4×
 replay checks use the exact same scene. Watch the number of verified frames per path when interpreting results.
+
+### Comparing 2× and 3× pipelines
+
+Build with `python3 -B tests/gpu3d/build-logger.py --scales`. This replaces the local Maelle Benchmark package.
+It instruments a temporary tree and uses the existing manual and MiGoomba from a normal build.
+
+1. Launch Maelle Benchmark and load an active DS 3D scene, ideally from a state. Loading a state or resuming
+   restarts the sequence. The test selects hardware rendering, disables frameskip and overrides scale and AA
+   during gameplay. Leave the game running without opening menus.
+2. Watch for six notices. Each AA setting (Off, DS-style, Multisample) runs first at 2× and then at 3×.
+   The 9,216 emulated frames take at least 154 seconds. Verification can cause brief stutters.
+3. After the completion notice the new 3× MSAA path keeps running. Leave this going for several minutes
+   to check for drift. Allow at least three seconds for the periodic writer before closing the game.
+4. Save `/wiiu/apps/maelle/scales.bin` before restarting the app. Run `python3 -B tests/gpu3d/scales.py scales.bin`.
+   Use separate logs for Pokémon Black 2 at Press Start, Mario Kart DS during a race and overdraw.nds on AUTO.
+   A game must request AA for the AA modes to engage. Capture and edge coverage depend on the scene.
+
+Each phase lasts 1,536 frames. On frames 32–63 the renderer replays the same input through both paths before
+publishing rows. The comparison covers packed high-resolution pixels, native readback and the rows available
+at early fences. Tiled images go through the renderer's pack shader for comparison. Each replay keeps the
+baseline image alongside the pooled output for the UI, including captures that retain that frame. The UI
+compares both composed DS screens before display filtering, expanding native 2D pixels by integer repetition.
+It uses the same 2D input for both passes. A capture whose source was never replayed is excluded. Zero capture
+checks means that feature still needs exercise. A check value of 0xffffffff marks an unavailable comparison.
+
+Timing starts at frame 128. Groups of four 32-frame blocks use baseline, new, new, baseline order. The report
+drops the first three and last frame of each block, reports mean work, median render, P99 work, late frames,
+UI repeats, skipped frame IDs and FPS. The two paths share the texture cache and decoded alpha metadata.
+Nearby render pairs have equal polygon counts and matching AA, edge, fog and bitmap states. Their scenes may
+still differ. Negative paired deltas favor the new path. Endurance rows cover up to 1,800 frames at a time
+after a six-second settling period. The analyzer selects the longest uninterrupted session and exits nonzero
+for failed comparisons or incomplete coverage. Run `python3 -B tests/gpu3d/test_scales.py` for host checks.
