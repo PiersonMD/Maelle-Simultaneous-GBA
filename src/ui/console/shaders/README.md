@@ -14,6 +14,11 @@ Use `gpu3d_band.vsh` for the pixel shaders with `_band_` in their name, includin
 The depth shaders keep just the 16-bit depth in the second target. The fill shader reads solid coverage
 from color alpha. The lite shaders write only color for translucent passes that leave depth unchanged.
 
+The MSAA attribute shaders (`gpu3d_ms_attr` and `gpu3d_ms_band_attr`) handle passes made entirely of
+solid modulated triangles. They sample texture alpha for the alpha test and write full-precision ID, flags
+and depth to the second target. The three edge distances are zero for these triangles, so the usual
+coverage calculation adds a constant `(1 - 0.5) * 0.984375 = 0.4921875` to the rounded ID and flags.
+
 ## Packing ALU instructions
 
 The GPU runs an ALU group of up to five instructions, x, y, z and w plus the transcendental slot t, in the time of one,

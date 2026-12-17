@@ -73,7 +73,8 @@ extern const uint8_t gpu3d_color_gsh[], gpu3d_modulate_gsh[], gpu3d_decal_gsh[],
 
 extern const uint8_t gpu3d_depth_color_gsh[], gpu3d_depth_modulate_gsh[],
     gpu3d_depth_band_modulate_gsh[], gpu3d_depth_fill_gsh[],
-    gpu3d_aa_tiled_gsh[], gpu3d_lite_modulate_gsh[], gpu3d_lite_band_modulate_gsh[];
+    gpu3d_aa_tiled_gsh[], gpu3d_lite_modulate_gsh[], gpu3d_lite_band_modulate_gsh[],
+    gpu3d_ms_attr_gsh[], gpu3d_ms_band_attr_gsh[];
 
 std::mutex gx2Mutex;
 
@@ -335,7 +336,7 @@ private:
     static const uint32_t MAX_EDGE_INDICES = 2048 * 10 * 2; // Enough for every edge of the most polygons
 
     WHBGfxShaderGroup groups[13];
-    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{}, tiledAA{}, liteMod[2]{};
+    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{}, tiledAA{}, liteMod[2]{}, msAttr[2]{};
     // The textured shaders for polygons cut into bands, indexed like groups: modulate, decal, translucent modulate, and
     // toon or highlight shading and its translucent version at 7 and 12
     WHBGfxShaderGroup bandGroups[13];
@@ -526,9 +527,13 @@ bool Gpu3DWiiU::init() {
         !WHBGfxLoadGFDShaderGroup(&tiledAA, 0, gpu3d_aa_tiled_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&depthFill, 0, gpu3d_depth_fill_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&liteMod[0], 0, gpu3d_lite_modulate_gsh) ||
-        !WHBGfxLoadGFDShaderGroup(&liteMod[1], 0, gpu3d_lite_band_modulate_gsh)) return false;
+        !WHBGfxLoadGFDShaderGroup(&liteMod[1], 0, gpu3d_lite_band_modulate_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&msAttr[0], 0, gpu3d_ms_attr_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&msAttr[1], 0, gpu3d_ms_band_attr_gsh)) return false;
     for (auto *g : { &depthColor, &depthMod[0], &depthMod[1] })
         g->pixelShader->regs.cb_shader_mask = 0x1F;
+    for (auto &g : msAttr)
+        g.pixelShader->regs.cb_shader_mask = 0xFF;
 
     // Set up nearest-neighbor samplers for each combination of clamping, repeating and flipping
     static const GX2TexClampMode modes[] = { GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_CLAMP_MODE_WRAP, GX2_TEX_CLAMP_MODE_MIRROR };
@@ -1408,6 +1413,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool marksDirty = false;
     bool alphaDisabled = false;
     bool clearedMS = false;
+    bool solidMSAttribs = false;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
     GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
     auto setupPass = [&](int pass) {
@@ -1478,6 +1484,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     };
 
     auto pixelShader = [&](WHBGfxShaderGroup &group, const GpuDraw &draw) {
+        if (solidMSAttribs) return msAttr[draw.band].pixelShader;
         // The multisampled pass only exports colors. Keep the discard shader on split draws.
         if (msaa && tiled && !attribs && draw.shader == 1 && &group == &(draw.band ? bandGroups : groups)[1])
             return liteMod[draw.band].pixelShader;
@@ -1729,7 +1736,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 bound.translucent = draw.translucent;
             }
             if (all || bound.depthWrite != draw.depthWrite || bound.func != func || bound.stencilFunc != stencilFunc) {
-                GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, TRUE, FALSE, stencilFunc,
+                GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, !solidMSAttribs, FALSE, stencilFunc,
                     GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
                     GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
                     GX2_STENCIL_FUNCTION_KEEP);
@@ -1737,7 +1744,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 bound.func = func;
                 bound.stencilFunc = stencilFunc;
             }
-            if (all || bound.stencil != draw.stencil) {
+            if (!solidMSAttribs && (all || bound.stencil != draw.stencil)) {
                 uint8_t write = trackClear ? 0xFF : 0x7F;
                 GX2SetStencilMask(0x7F, write, draw.stencil, 0x7F, write, draw.stencil);
                 bound.stencil = draw.stencil;
@@ -2909,8 +2916,17 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     lastShadowId = -1;
                     marksLost = false;
                     while (end && !draws[end - 1].depthWrite && !draws[end - 1].split) --end;
+
+                    // If only solid modulated triangles remain, no draw reads stencil IDs.
+                    // Edge marking starts with bit 7 clear. Keep texture alpha for cutouts.
+                    solidMSAttribs = !bitmap && end &&
+                        std::all_of(draws.begin(), draws.begin() + end, [](const GpuDraw &d) {
+                            return d.shader == 1 && d.solid && d.depthWrite && !d.translucent && !d.shadow &&
+                                !d.depthEqual && !d.split && !d.rows && !d.quads && !d.lines;
+                        });
                 }
                 submitRange(0, end);
+                solidMSAttribs = false;
 
                 // Resolve directly into the pooled tiled surface when available.
                 if (pass == 0) {
