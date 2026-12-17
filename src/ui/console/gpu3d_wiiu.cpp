@@ -71,6 +71,9 @@ extern const uint8_t gpu3d_color_gsh[], gpu3d_modulate_gsh[], gpu3d_decal_gsh[],
     gpu3d_toontrans_gsh[], gpu3d_rows_gsh[], gpu3d_band_modulate_gsh[], gpu3d_band_modtrans_gsh[],
     gpu3d_band_decal_gsh[], gpu3d_band_toon_gsh[], gpu3d_band_toontrans_gsh[], gpu3d_mark_gsh[];
 
+extern const uint8_t gpu3d_depth_color_gsh[], gpu3d_depth_modulate_gsh[],
+    gpu3d_depth_band_modulate_gsh[], gpu3d_depth_fill_gsh[];
+
 std::mutex gx2Mutex;
 
 namespace {
@@ -265,6 +268,8 @@ struct RenderTargets {
     GX2Texture attribTexture; // The attributes again, for the edge marking pass to read
     GX2ColorBuffer attribCompact; // The attributes in 16 bits each, which is faster when edge marking doesn't need more
     GX2Texture attribCompactTexture;
+    GX2ColorBuffer crackDepth{}; // Depth only, sharing the compact buffer's storage
+    GX2Texture crackDepthTexture{};
     GX2Texture colorTexture; // The colors again, for the anti-aliasing pass to read
     // The same textures covering only the top-left area that native frames use, so passes reading neighbors past the
     // frame's right and bottom edges get its last pixels, like high-res frames get theirs, not what's left beyond them
@@ -322,6 +327,7 @@ private:
     static const uint32_t MAX_EDGE_INDICES = 2048 * 10 * 2; // Enough for every edge of the most polygons
 
     WHBGfxShaderGroup groups[13];
+    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{};
     // The textured shaders for polygons cut into bands, indexed like groups: modulate, decal, translucent modulate, and
     // toon or highlight shading and its translucent version at 7 and 12
     WHBGfxShaderGroup bandGroups[13];
@@ -490,6 +496,14 @@ bool Gpu3DWiiU::init() {
         if (!WHBGfxInitFetchShader(&bandGroups[i])) return false;
         bandGroups[i].pixelShader->regs.cb_shader_mask = 0xFF;
     }
+
+    // These pixel shaders share the ordinary groups' vertex and fetch shaders.
+    if (!WHBGfxLoadGFDShaderGroup(&depthColor, 0, gpu3d_depth_color_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&depthMod[0], 0, gpu3d_depth_modulate_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&depthMod[1], 0, gpu3d_depth_band_modulate_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&depthFill, 0, gpu3d_depth_fill_gsh)) return false;
+    for (auto *g : { &depthColor, &depthMod[0], &depthMod[1] })
+        g->pixelShader->regs.cb_shader_mask = 0x1F;
 
     // Set up nearest-neighbor samplers for each combination of clamping, repeating and flipping
     static const GX2TexClampMode modes[] = { GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_CLAMP_MODE_WRAP, GX2_TEX_CLAMP_MODE_MIRROR };
@@ -662,6 +676,23 @@ bool RenderTargets::init(int scale, const RenderTargets *storage) {
     attribCompactTexture.viewNumSlices = 1;
     attribCompactTexture.compMap = 0x00010405;
     GX2InitTextureRegs(&attribCompactTexture);
+
+    // Depth-only crack filling reuses the compact attribute storage at each resolution.
+    crackDepth.surface = attribCompact.surface;
+    crackDepth.surface.format = GX2_SURFACE_FORMAT_UNORM_R16;
+    crackDepth.surface.image = nullptr;
+    crackDepth.surface.tileMode = targetTiling;
+    crackDepth.surface.swizzle = 0;
+    crackDepth.viewNumSlices = 1;
+    GX2CalcSurfaceSizeAndAlignment(&crackDepth.surface);
+    GX2InitColorBufferRegs(&crackDepth);
+    if (bindTargetImage(crackDepth.surface, &attribCompact.surface)) {
+        crackDepthTexture.surface = crackDepth.surface;
+        crackDepthTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
+        crackDepthTexture.viewNumSlices = 1;
+        crackDepthTexture.compMap = 0x00040405;
+        GX2InitTextureRegs(&crackDepthTexture);
+    }
 
     // Let the colors be read as a texture too, and create the linear layout for packed frames
     memset(&colorTexture, 0, sizeof(colorTexture));
@@ -1181,6 +1212,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     auto translucentPolygon = [](const _Polygon &p) {
         return (p.alpha && p.alpha < 0x3F) || p.textureFmt == 1 || p.textureFmt == 6;
     };
+    // With MAX alpha blending over a transparent clear, full alpha identifies solid pixels.
+    // Only use this for ordinary modulated or untextured draws. Wireframes with indexed alpha
+    // aren't split into two draws and can leave full alpha without setting the solid flag.
+    bool depthEligible = fillCracks && compact && view.crackDepth.surface.image;
     bool trackClear = false;
     if (tiled && !msaa && clearUnblended && blending && (wBuffer || clearDepth == 0x7FFF)) {
         for (int i = 0; i < polygonCount; ++i) {
@@ -1189,6 +1224,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 trackClear = false;
                 break;
             }
+            if (p.mode == 2 || (p.mode == 1 && texturing && p.textureFmt) || (!p.alpha && translucentPolygon(p)))
+                depthEligible = false;
             trackClear |= translucentPolygon(p);
         }
     }
@@ -1297,18 +1334,23 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         GX2ChannelMask colorMask, attribMask;
     } bound = {};
 
+    bool depthOnly = trackClear && !fog && depthEligible;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
+    GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
     auto setupPass = [&](int pass) {
         bound.valid = false;
         GX2ColorBuffer &target = pass ? frameColor : view.msaaColor;
-        GX2ColorBuffer &attribTarget = pass ? attribTarget1 : view.msaaAttribs;
+        GX2ColorBuffer &attribTarget = depthOnly ? view.crackDepth : pass ? attribTarget1 : view.msaaAttribs;
         GX2DepthBuffer &depthTarget = pass ? view.depthBuffer : view.msaaDepth;
         colorMask = (pass == 0 || !msaa) ? GX2_CHANNEL_MASK_RGBA : NO_CHANNELS;
         attribs = writeAttribs && pass == 1;
         GX2SetContextState(state);
         if (colorMask && !bitmap)
             GX2ClearColor(&target, clearR, clearG, clearB, clearA);
-        if (attribs && !bitmap) GX2ClearColor(&attribTarget, clearIdValue, clearDepthAttrib, 0, 0);
+        // The depth-only fill compares depths only when the center and both vertical
+        // neighbors are solid. All three have written depth, so the clear value is unused.
+        if (attribs && !bitmap && !depthOnly)
+            GX2ClearColor(&attribTarget, clearIdValue, clearDepthAttrib, 0, 0);
         GX2ClearDepthStencilEx(&depthTarget, depthClear, clearStencil, GX2_CLEAR_FLAGS_BOTH);
         GX2SetContextState(state);
         GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
@@ -1359,12 +1401,18 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
     };
 
+    auto pixelShader = [&](WHBGfxShaderGroup &group, const GpuDraw &draw) {
+        if (!depthOnly) return group.pixelShader;
+        if (!draw.shader) return depthColor.pixelShader;
+        return depthMod[draw.band].pixelShader;
+    };
+
     // Set a group's shaders for a draw, which takes its vertex shader from the row shader if it's drawn from row records
     auto setShaders = [&](WHBGfxShaderGroup &group, const GpuDraw &draw) {
         WHBGfxShaderGroup &vertex = draw.rows ? rowGroup : group;
         GX2SetFetchShader(&vertex.fetchShader);
         GX2SetVertexShader(vertex.vertexShader);
-        GX2SetPixelShader(group.pixelShader);
+        GX2SetPixelShader(pixelShader(group, draw));
         if (draw.rows) GX2SetVertexUniformReg(0, 16, rowParams);
     };
 
@@ -1530,7 +1578,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             WHBGfxShaderGroup *pixelGroup = &(draw.band ? bandGroups : groups)[draw.shader];
             WHBGfxShaderGroup *vertexGroup = draw.rows ? &rowGroup : pixelGroup;
             GX2ChannelMask attribMask = !attribs ? NO_CHANNELS : draw.solid ? GX2_CHANNEL_MASK_RGBA :
-                draw.depthWrite ? GX2_CHANNEL_MASK_G : NO_CHANNELS;
+                draw.depthWrite ? depthMask : NO_CHANNELS;
             GX2CompareFunction stencilFunc = draw.solid ? GX2_COMPARE_FUNC_ALWAYS : GX2_COMPARE_FUNC_NOT_EQUAL;
             bool all = !bound.valid;
             // Constants are sent again with new shaders too, in case setting those changes them
@@ -1538,7 +1586,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             if (shaders) {
                 GX2SetFetchShader(&vertexGroup->fetchShader);
                 GX2SetVertexShader(vertexGroup->vertexShader);
-                GX2SetPixelShader(pixelGroup->pixelShader);
+                GX2SetPixelShader(pixelShader(*pixelGroup, draw));
                 if (draw.rows) GX2SetVertexUniformReg(0, 16, rowParams);
                 bound.vertexGroup = vertexGroup;
                 bound.pixelGroup = pixelGroup;
@@ -1683,8 +1731,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
                 GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
             GX2SetStencilMask(0x80, 0xFF, draw.stencil & 0x7F, 0x80, 0xFF, draw.stencil & 0x7F);
-            GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.depthWrite ? GX2_CHANNEL_MASK_G :
-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+            GX2SetTargetChannelMasks(colorMask, (attribs && draw.depthWrite) ? GX2_CHANNEL_MASK_G : NO_CHANNELS,
+                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
             drawDraw(draw, HB_GPU_DRAW_SHADOW_US);
             return;
         }
@@ -1749,8 +1797,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
                 GX2_STENCIL_FUNCTION_KEEP);
             GX2SetStencilMask(0x80, 0xFF, draw.stencil, 0x80, 0xFF, draw.stencil);
-            GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.depthWrite ? GX2_CHANNEL_MASK_G :
-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+            GX2SetTargetChannelMasks(colorMask, (attribs && draw.depthWrite) ? depthMask : NO_CHANNELS,
+                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
             drawDraw(draw, HB_GPU_DRAW_UNBLENDED_US);
             GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
         }
@@ -1762,7 +1810,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // translucent ones that write depth set it there too, which fog uses: Mario Kart's translucent road would
         // otherwise be fogged by the sky's depth behind it
         GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.solid ? GX2_CHANNEL_MASK_RGBA :
-            draw.depthWrite ? GX2_CHANNEL_MASK_G : NO_CHANNELS,
+            draw.depthWrite ? depthMask : NO_CHANNELS,
             NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
         drawDraw(draw, draw.split ? (draw.shader == 7 ? HB_GPU_DRAW_TOONTRANS_US : HB_GPU_DRAW_MODTRANS_US) : shaderSlot);
     };
@@ -2695,12 +2743,15 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
             GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS);
-            // Reset bit 7 if it tracked untouched pixels or a draw could have left marks there.
-            if (trackClear || std::any_of(draws.begin(), draws.end(), [&](const GpuDraw &d) {
+            // When tracking untouched pixels the top two bits are 10 on clear,
+            // 00 on solid and 01 on translucent pixels. Once the last polygon has
+            // drawn, 11 uniquely marks an edge without a full-screen reset.
+            uint8_t markMask = depthOnly ? 0xC0 : 0x80;
+            if (!depthOnly && (trackClear || std::any_of(draws.begin(), draws.end(), [&](const GpuDraw &d) {
                     return d.shadow || d.depthEqual || (clearUnblended && d.translucent);
-                }))
+                })))
                 GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            GX2SetStencilMask(0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+            GX2SetStencilMask(markMask, markMask, markMask, markMask, markMask, markMask);
             // Only edges in front of what was drawn mark pixels: a crack shows what's behind the polygons around it,
             // while a pixel drawn by a polygon whose own edge passes there, like the background through a hole in a
             // texture, isn't one. Edges are moved a little farther than they are, by less than the fill below needs a
@@ -2725,30 +2776,31 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // marking and anti-aliasing don't treat them as edges; only cracks are written, which nothing else reads
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                 frameColor.surface.image, frameColor.surface.imageSize);
+            GX2Surface &attributes = depthOnly ? view.crackDepth.surface : attribTarget1.surface;
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                attribTarget1.surface.image, attribTarget1.surface.imageSize);
+                attributes.image, attributes.imageSize);
             WHBGfxShaderGroup &group = groups[10];
             GX2SetFetchShader(&group.fetchShader);
             GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(group.pixelShader);
-            GX2SetPixelTexture(&attribRead, 0);
+            GX2SetPixelShader(depthOnly ? depthFill.pixelShader : group.pixelShader);
+            GX2SetPixelTexture(depthOnly ? &view.crackDepthTexture : &attribRead, 0);
             GX2SetPixelSampler(&samplers[0], 0);
             GX2SetPixelTexture(&colorRead, 1);
             GX2SetPixelSampler(&samplers[0], 1);
             // How much farther than both neighbors up and down makes a pixel a gap: W by a ratio, which adds to its log,
             // and Z by an amount; a W ratio of 1/16 more, like the edges' margin above, since what shows through a gap at
             // the far end of Spirit Tracks' opening tunnel is only about 1/7 farther
-            float scale[] = { compact ? 256.0f : 1.0f, (wBuffer && !compact) ? 1.0625f : 1.0f,
+            float scale[] = { depthOnly ? 0.99f : compact ? 256.0f : 1.0f, (wBuffer && !compact) ? 1.0625f : 1.0f,
                 !wBuffer ? (compact ? float(0x10000) / 0x1000000 : 0x10000) : (compact ? log2f(1.0625f) / 32 : 0.0f), 0 };
             GX2SetPixelUniformReg(0, 4, scale);
             GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
                 GX2_COMPARE_FUNC_EQUAL, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
                 GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
                 GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetStencilMask(0x80, 0, 0x80, 0x80, 0, 0x80);
+            GX2SetStencilMask(markMask, 0, markMask, markMask, 0, markMask);
             GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
-            GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+            GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, depthOnly ? NO_CHANNELS : GX2_CHANNEL_MASK_RGBA,
+                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
             GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
             HB_LAP(HB_GPU_PASS_FILL_US);
         }
