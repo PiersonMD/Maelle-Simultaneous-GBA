@@ -1344,8 +1344,49 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         if (draw.rows) GX2SetVertexUniformReg(0, 16, rowParams);
     };
 
+#if defined(HEARTBEAT) && defined(GPU_TIMELINE)
+    OSTime hbStart = 0;
+    uint32_t hbMainSubmitted = 0;
+    auto hbUs = [&]() { return (uint32_t)OSTicksToMicroseconds(OSGetSystemTime() - hbStart); };
+    // Wait for the GPU to finish a pass, adding the time since the last one to its slot
+    OSTime hbLapStart = 0;
+    auto hbLap = [&](HeartbeatSlot slot) {
+        // Wait by polling the retired timestamp, since GX2DrawDone never returns after the GPU recovers from a hang,
+        // and report parts the GPU took over 250 ms on with the last draw sent
+        GX2Flush();
+        OSTime submitted = GX2GetLastSubmittedTimeStamp();
+        hbMainSubmitted = hbUs();
+        while (GX2GetRetiredTimeStamp() < submitted)
+            OSSleepTicks(OSMicrosecondsToTicks(20));
+        OSTime now = OSGetSystemTime();
+        static int stalls = 0;
+        if (OSTicksToMilliseconds(now - hbLapStart) > 250 && stalls < 16) {
+            stalls++;
+            char message[64];
+            __os_snprintf(message, sizeof(message), "GPU stalled %u ms in frame %u",
+                (uint32_t)OSTicksToMilliseconds(now - hbLapStart), frameCount);
+            if (FILE *file = openHangReport(message)) fclose(file);
+            now = OSGetSystemTime();
+        }
+        uint32_t elapsed = OSTicksToMicroseconds(now - hbLapStart);
+        HB_ADD(slot, elapsed);
+        if (slot >= HB_GPU_DRAW_COLOR_US && slot < HB_GPU_VTX_COLOR)
+            HB_ADD(HB_GPU_PASS_POLY_US, elapsed);
+        hbLapStart = now;
+    };
+    auto hbDrawLap = [&](HeartbeatSlot slot, uint32_t vertices) {
+        hbLap(slot);
+        HB_ADD(HB_GPU_VTX_COLOR + (slot - HB_GPU_DRAW_COLOR_US), vertices);
+    };
+#define HB_DRAW_LAP(slot, vertices) hbDrawLap(slot, vertices)
+#define HB_LAP(slot) hbLap(slot)
+#else
+#define HB_DRAW_LAP(slot, vertices) do {} while (0)
+#define HB_LAP(slot) do {} while (0)
+#endif
+
     // Draw a draw's vertices, or its row records, each an instance of a 4-corner quad; draws of nothing are skipped
-    auto drawDraw = [&](const GpuDraw &draw) {
+    auto drawDraw = [&](const GpuDraw &draw, [[maybe_unused]] HeartbeatSlot slot = HB_COUNT) {
         if (!draw.rows) {
             drawVertices(draw.primitive(), draw.count, draw.first);
         }
@@ -1353,6 +1394,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAttribBuffer(2, draw.count * sizeof(RowRecord), sizeof(RowRecord), &rowRecords[draw.first]);
             GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, draw.count);
         }
+#if defined(HEARTBEAT) && defined(GPU_TIMELINE)
+        // Time each actual draw. A single batch can run several shaders and stencil passes.
+        if (draw.count && slot != HB_COUNT)
+            HB_DRAW_LAP(slot, draw.rows ? draw.count * 4 : draw.count);
+#endif
     };
 
     // Set the shaders and textures for a group of triangles
@@ -1385,7 +1431,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
         GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
             NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-        drawDraw(draw);
+        drawDraw(draw, HB_GPU_DRAW_MASK_US);
         GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
     };
 
@@ -1411,11 +1457,14 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
             NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
         GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+        HB_DRAW_LAP(HB_GPU_DRAW_MASK_CLEAR_US, 6);
         GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
     };
 
     // Draw a group of triangles
     auto submitDraw = [&](GpuDraw &draw) {
+        HeartbeatSlot shaderSlot = draw.shader == 7 ? HB_GPU_DRAW_TOON_US : draw.shader == 2 ? HB_GPU_DRAW_DECAL_US :
+            draw.shader == 1 ? HB_GPU_DRAW_MODULATE_US : HB_GPU_DRAW_COLOR_US;
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
         // Describe the draw before sending it, with its vertices' ranges, so a hang report shows the one the GPU is stuck on
         {
@@ -1517,7 +1566,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 bound.attribMask = attribMask;
             }
             bound.valid = true;
-            drawDraw(draw);
+            drawDraw(draw, shaderSlot);
             return;
         }
         bound.valid = false;
@@ -1537,7 +1586,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
             GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw);
+            drawDraw(draw, HB_GPU_DRAW_EQUAL_US);
             GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
         }
         bindDraw(draw);
@@ -1562,6 +1611,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                     NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
                 GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+                HB_DRAW_LAP(HB_GPU_DRAW_MASK_CLEAR_US, 6);
                 masksFirst = &draw - draws.data();
                 lastShadowId = -1;
                 marksLost = false;
@@ -1596,7 +1646,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
             GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw);
+            drawDraw(draw, HB_GPU_DRAW_MASK_US);
             GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
 
             // Then draw them where the marks are left, like translucent pixels, removing the marks they draw over;
@@ -1610,7 +1660,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetStencilMask(0x80, 0xFF, draw.stencil & 0x7F, 0x80, 0xFF, draw.stencil & 0x7F);
             GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.depthWrite ? GX2_CHANNEL_MASK_G :
                 NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw);
+            drawDraw(draw, HB_GPU_DRAW_SHADOW_US);
             return;
         }
         if (draw.split) {
@@ -1625,7 +1675,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetStencilMask(stencilTest, stencilWrite, draw.stencil & 0x3F, stencilTest, stencilWrite, draw.stencil & 0x3F);
             GX2SetTargetChannelMasks(colorMask, attribs ? GX2_CHANNEL_MASK_RGBA : NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw);
+            drawDraw(draw, shaderSlot);
             GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
             if (draw.shader != 1 && draw.shader != 7) return;
             if (equalMarks) {
@@ -1640,7 +1690,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
                 GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                     NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-                drawDraw(draw);
+                drawDraw(draw, HB_GPU_DRAW_EQUAL_US);
                 GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
             }
             setShaders((draw.band ? bandGroups : groups)[draw.shader == 7 ? 12 : 3], draw);
@@ -1663,7 +1713,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetStencilMask(0x40, 0x80, 0x80, 0x40, 0x80, 0x80); // No translucent flag; set the top bit
             GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw);
+            drawDraw(draw, HB_GPU_DRAW_ALPHA_MARK_US);
             GX2SetViewport(0, 0, width, height, 0, 1);
 
             // The reference has no top bit, so it passes where the bit differs from it and writes it cleared
@@ -1675,7 +1725,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetStencilMask(0x80, 0xFF, draw.stencil, 0x80, 0xFF, draw.stencil);
             GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.depthWrite ? GX2_CHANNEL_MASK_G :
                 NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw);
+            drawDraw(draw, HB_GPU_DRAW_UNBLENDED_US);
             GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
         }
         GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, TRUE, FALSE, stencilFunc, GX2_STENCIL_FUNCTION_REPLACE,
@@ -1688,7 +1738,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.solid ? GX2_CHANNEL_MASK_RGBA :
             draw.depthWrite ? GX2_CHANNEL_MASK_G : NO_CHANNELS,
             NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-        drawDraw(draw);
+        drawDraw(draw, draw.split ? (draw.shader == 7 ? HB_GPU_DRAW_TOONTRANS_US : HB_GPU_DRAW_MODTRANS_US) : shaderSlot);
     };
 
     // On heavy frames, the polygons built so far are sent in pieces while the rest are built, so the GPU draws them
@@ -1707,36 +1757,6 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     uint32_t sentVertices = 0, sentRows = 0;
     std::unique_lock<std::mutex> guard(gx2Mutex, std::defer_lock);
     HB_TIMER(hbDraw);
-#if defined(HEARTBEAT) && defined(GPU_TIMELINE)
-    OSTime hbStart = 0;
-    auto hbUs = [&]() { return (uint32_t)OSTicksToMicroseconds(OSGetSystemTime() - hbStart); };
-    // Wait for the GPU to finish a pass, adding the time since the last one to its slot
-    OSTime hbLapStart = 0;
-    auto hbLap = [&](HeartbeatSlot slot) {
-        // Wait by polling the retired timestamp, since GX2DrawDone never returns after the GPU recovers from a hang,
-        // and report parts the GPU took over 250 ms on with the last draw sent
-        GX2Flush();
-        OSTime submitted = GX2GetLastSubmittedTimeStamp();
-        while (GX2GetRetiredTimeStamp() < submitted)
-            OSSleepTicks(OSMicrosecondsToTicks(20));
-        OSTime now = OSGetSystemTime();
-        static int stalls = 0;
-        if (OSTicksToMilliseconds(now - hbLapStart) > 250 && stalls < 16) {
-            stalls++;
-            char message[64];
-            __os_snprintf(message, sizeof(message), "GPU stalled %u ms in frame %u",
-                (uint32_t)OSTicksToMilliseconds(now - hbLapStart), frameCount);
-            if (FILE *file = openHangReport(message)) fclose(file);
-            now = OSGetSystemTime();
-        }
-        Heartbeat::values[slot] += (uint32_t)OSTicksToMicroseconds(now - hbLapStart);
-        hbLapStart = now;
-    };
-#define HB_LAP(slot) hbLap(slot)
-#else
-#define HB_LAP(slot) do {} while (0)
-#endif
-
     // Start the frame on the GPU once GX2 is held, making what the CPU wrote so far visible to it; this adds GPU
     // commands, so it has to be done with GX2 held
     auto startFrame = [&]() {
@@ -2609,15 +2629,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 if (pass == 1 && msaa && !writeAttribs) break;
                 setupPass(pass);
                 HB_LAP(HB_GPU_PASS_CLEAR_US);
-                for (GpuDraw &draw : draws) {
+                for (GpuDraw &draw : draws)
                     submitDraw(draw);
-#if defined(HEARTBEAT) && defined(GPU_TIMELINE)
-                    // Time each draw by its shader, with shadows on their own
-                    int kind = draw.shadow ? 5 : (draw.shader == 7) ? 4 : std::min<int>(draw.shader, 3);
-                    hbLap(HeartbeatSlot(HB_GPU_DRAW_COLOR_US + kind));
-                    HB_ADD(HeartbeatSlot(HB_GPU_VTX_COLOR + kind), draw.count);
-#endif
-                }
 
                 // Average the multisampled colors into the color buffer, through a tiled surface the GPU can resolve to
                 if (pass == 0) {
@@ -2635,8 +2648,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         HB_ADD(HB_GPU_DRAWS, draws.size());
         HB_ADD(HB_GPU_VERTICES, count);
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
-        Heartbeat::values[HB_GPU_MAIN_SUBMIT_US] += hbUs();
-        hbLap(HB_GPU_PASS_POLY_US);
+        Heartbeat::values[HB_GPU_MAIN_SUBMIT_US] += hbMainSubmitted;
         Heartbeat::values[HB_GPU_MAIN_DONE_US] += hbUs();
         if (msaa) HB_INC(HB_GPU_MSAA_FRAMES);
         if (height > 192) HB_INC(HB_GPU_HIRES_FRAMES);

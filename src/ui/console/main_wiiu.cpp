@@ -2187,12 +2187,15 @@ int logHeartbeat(int, void *) {
             per(HB_GPU_PASS_MARK_US, gpuFrames), per(HB_GPU_PASS_FILL_US, gpuFrames), per(HB_GPU_PASS_EDGE_US, gpuFrames), per(HB_GPU_PASS_FOG_US, gpuFrames), per(HB_GPU_PASS_AA_US, gpuFrames),
             per(HB_GPU_PASS_PACK_US, gpuFrames), v[HB_GPU_MSAA_FRAMES] - last[HB_GPU_MSAA_FRAMES],
             v[HB_GPU_HIRES_FRAMES] - last[HB_GPU_HIRES_FRAMES]);
-        fprintf(file, "   gpu polygon pass per frame: clear %u | draws by shader, us and vertices: color %u %u, modulate %u %u, "
-            "decal %u %u, translucent modulate %u %u, toon %u %u, shadow %u %u\n", per(HB_GPU_PASS_CLEAR_US, gpuFrames),
-            per(HB_GPU_DRAW_COLOR_US, gpuFrames), per(HB_GPU_VTX_COLOR, gpuFrames), per(HB_GPU_DRAW_MODULATE_US, gpuFrames),
-            per(HB_GPU_VTX_MODULATE, gpuFrames), per(HB_GPU_DRAW_DECAL_US, gpuFrames), per(HB_GPU_VTX_DECAL, gpuFrames),
-            per(HB_GPU_DRAW_MODTRANS_US, gpuFrames), per(HB_GPU_VTX_MODTRANS, gpuFrames), per(HB_GPU_DRAW_TOON_US, gpuFrames),
-            per(HB_GPU_VTX_TOON, gpuFrames), per(HB_GPU_DRAW_SHADOW_US, gpuFrames), per(HB_GPU_VTX_SHADOW, gpuFrames));
+        static const char *drawNames[] = { "color", "modulate", "decal", "translucent modulate", "toon", "shadow",
+            "translucent toon", "shadow mask", "shadow clear", "equal depth", "alpha mark", "unblended" };
+        static_assert(sizeof(drawNames) / sizeof(*drawNames) == HB_GPU_VTX_COLOR - HB_GPU_DRAW_COLOR_US);
+        fprintf(file, "   gpu polygon pass per frame: clear %u | draws by pass, us and vertices",
+            per(HB_GPU_PASS_CLEAR_US, gpuFrames));
+        for (int i = 0; i < HB_GPU_VTX_COLOR - HB_GPU_DRAW_COLOR_US; i++)
+            fprintf(file, ", %s %u %u", drawNames[i], per(HeartbeatSlot(HB_GPU_DRAW_COLOR_US + i), gpuFrames),
+                per(HeartbeatSlot(HB_GPU_VTX_COLOR + i), gpuFrames));
+        fputc('\n', file);
 #endif
         fprintf(file, "   gpu build parts per frame: before polygons %u, setup %u, vertices %u, triangles %u (row spans %u), sending %u, "
             "after polygons %u, textures %u, rest %d us\n", per(HB_GPU_PRELOOP_US, gpuFrames), setupUs, vertexUs, fanUs,

@@ -102,13 +102,25 @@ enum HeartbeatSlot {
     HB_GPU_DRAW_DECAL_US, // Decal textures
     HB_GPU_DRAW_MODTRANS_US, // Translucent modulated textures
     HB_GPU_DRAW_TOON_US, // Toon and highlight shading
-    HB_GPU_DRAW_SHADOW_US, // Shadow masks and shadows
+    HB_GPU_DRAW_SHADOW_US, // Drawing shadows
+    HB_GPU_DRAW_TOONTRANS_US, // Translucent pass of split toon draws
+    HB_GPU_DRAW_MASK_US, // Marking shadow masks and excluding shadows' own IDs
+    HB_GPU_DRAW_MASK_CLEAR_US, // Full-screen clears of shadow masks
+    HB_GPU_DRAW_EQUAL_US, // Stencil passes for the equal depth test
+    HB_GPU_DRAW_ALPHA_MARK_US, // Finding untouched clear pixels
+    HB_GPU_DRAW_UNBLENDED_US, // Translucent draws over those pixels
     HB_GPU_VTX_COLOR, // Vertices drawn by shader, in the same order
     HB_GPU_VTX_MODULATE,
     HB_GPU_VTX_DECAL,
     HB_GPU_VTX_MODTRANS,
     HB_GPU_VTX_TOON,
     HB_GPU_VTX_SHADOW,
+    HB_GPU_VTX_TOONTRANS,
+    HB_GPU_VTX_MASK,
+    HB_GPU_VTX_MASK_CLEAR,
+    HB_GPU_VTX_EQUAL,
+    HB_GPU_VTX_ALPHA_MARK,
+    HB_GPU_VTX_UNBLENDED,
     HB_GPU_MSAA_FRAMES, // GPU frames drawn multisampled
     HB_GPU_HIRES_FRAMES, // GPU frames drawn at high resolution
     HB_GPU_DRAWS, // Draw calls for polygons
