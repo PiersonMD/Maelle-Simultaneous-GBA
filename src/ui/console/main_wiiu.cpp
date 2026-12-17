@@ -573,6 +573,12 @@ static bool sharpValues(float *values, GX2Texture *texture, float tw, float th, 
     if (rotation) std::swap(w, h);
     float width = texture->surface.width, height = texture->surface.height;
     float sx = std::max(1.0f, std::floor(w / tw + 0.001f)), sy = std::max(1.0f, std::floor(h / th + 0.001f));
+    // A native 2D screen can stand in for repeated texels. Stretch its edge
+    // transitions by the same factor as the repetitions in the composed image.
+    if (tw > width) {
+        sx *= tw / width;
+        sy *= th / height;
+    }
     float set[] = { width, height, 1 / width, 1 / height, 0.5f / sx, 0.5f / sy, 1 - 0.5f / sx, 1 - 0.5f / sy,
         sx, sy, 0, 0 };
     memcpy(values, set, sizeof(set));
@@ -705,7 +711,12 @@ void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResSc
     for (int i = 0; i < 2; i++) {
         bool hasHiRes = ((hiResScreens & (1 << i)) && hiRes);
         bool hasCapture = (!(hiResScreens & (1 << i)) && hiResCapture);
-        GX2ColorBuffer &target = composeTargets[scale - 1][i][composeCurrent];
+        // Nearest and Sharp can repeat native pixels at display time. Keep
+        // full-size targets for captures, other filters and frame blending.
+        bool native = scale > 1 && !hasHiRes && !hasCapture && !Settings::screenGhost &&
+            (Settings::screenFilter == 0 || Settings::screenFilter == 1);
+        int index = native ? 0 : scale - 1;
+        GX2ColorBuffer &target = composeTargets[index][i][composeCurrent];
         GX2SetViewport(0, 0, target.surface.width, target.surface.height, 0, 1);
         GX2SetScissor(0, 0, target.surface.width, target.surface.height);
         GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
@@ -734,7 +745,7 @@ void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResSc
         GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
             target.surface.image, target.surface.imageSize);
         composedLast[i] = composed[i];
-        composed[i] = &composeTextures[scale - 1][i][composeCurrent];
+        composed[i] = &composeTextures[index][i][composeCurrent];
     }
     WHBGfxBeginRenderTV();
 }
@@ -1067,8 +1078,11 @@ void ConsoleUI::drawTexture(void *texture, float tx, float ty, float tw, float t
     // Convert texture coordinates to floats
     float s1 = tx / ((GX2Texture*)texture)->surface.width;
     float t1 = ty / ((GX2Texture*)texture)->surface.height;
-    float s2 = (tx + tw) / ((GX2Texture*)texture)->surface.width;
-    float t2 = (ty + th) / ((GX2Texture*)texture)->surface.height;
+    // Both composed screens cover their whole textures, even when the TV
+    // and GamePad use different screens and only one has high-res content.
+    bool fullScreen = screensComposed && (texture == composed[0] || texture == composed[1]);
+    float s2 = fullScreen ? 1.0f : (tx + tw) / ((GX2Texture*)texture)->surface.width;
+    float t2 = fullScreen ? 1.0f : (ty + th) / ((GX2Texture*)texture)->surface.height;
 
     // Convert the surface color to floats
     float r = float((color >> 0) & 0xFF) / 0xFF;
