@@ -140,3 +140,103 @@ Nearby render pairs have equal polygon counts and matching AA, edge, fog and bit
 still differ. Negative paired deltas favor the new path. Endurance rows cover up to 1,800 frames at a time
 after a six-second settling period. The analyzer selects the longest uninterrupted session and exits nonzero
 for failed comparisons or incomplete coverage. Run `python3 -B tests/gpu3d/test_scales.py` for host checks.
+
+### Testing 3× MSAA frame pacing
+
+Build with `python3 -B tests/gpu3d/build-logger.py --hold`. Use the separate Maelle Benchmark slot.
+Load a DS state in a demanding scene with active AA. Keep the camera still and leave the run uninterrupted.
+The test selects 3× MSAA and turns frameskip off. Loading a state or resuming starts a new session.
+Wait for “Pacing test complete” plus at least three seconds for the SD writer. Copy
+`/wiiu/apps/maelle/hold.bin` before restarting the app and run `python3 -B tests/gpu3d/pacing.py hold.bin`.
+
+After 120 warmup frames, eight blocks of 450 emulated frames alternate in ABBA order twice. Both modes use
+the same optimized renderer. A presents as the regular build did before the frame wait; B holds, as described below.
+After the trial the UI reverts to normal behavior. An earlier B, which retried a second empty poll for up to 500 µs,
+has been retired; `pacing.py` still reads its logs.
+
+The report excludes ten frames at each block boundary. It measures pickup intervals and looks up the flip
+timestamp for each fresh frame by matching its swap number to a flip count sampled by the UI or vsync thread.
+It omits missing pairs and reports their count. Compare the fraction of flip intervals above 41.7 ms, P99,
+skipped frame IDs and emulation speed together. Poll counts alone do not measure display cadence.
+
+On any empty UI poll, B leaves the last image on screen instead of drawing and swapping a repeated frame. It sleeps
+until the emulator thread signals a published frame, giving up after 100 ms, so GX2 never spends a vsync flipping a
+duplicate. The report labels the B rows "Hold" and shows how many empty polls were held and how long they waited.
+
+`--timeline` is the hold test with GPU timestamps, written to `timeline.bin`. The GPU writes a stamp at the end of its
+pipe at each UI lap point used by GPU_TIMELINE builds, without their GX2DrawDone, and at the start and end of each 3D
+render. Run `python3 -B tests/gpu3d/timeline.py timeline.bin` for each UI step's GPU cost on fresh and repeated frames,
+and for how often renders started on the GPU straight after UI work. `test_timeline.py` has the host checks.
+
+`--probe` adds CPU stage times to the timeline test and writes `probe.bin`. Each render logs when it started, took and
+released the GX2 lock, saw the GPU finish and ended, plus the CPU time and wakes of every thread that ran meanwhile,
+from `OSThread::coreTimeConsumedNs`. Run `python3 -B tests/gpu3d/probe.py probe.bin`, which compares slow (>21 ms)
+and fast renders. The OS adds a thread's time when it is switched out, so a thread still running when sampled shows
+less than it used. `test_probe.py` has the host checks.
+
+`--swap` adds GPU stamps after the GamePad copy and after `GX2SwapScanBuffers` to the probe test, every UI stamp
+converted to CPU time, and stamps around the renderer's early MSAA clear. It writes `swap.bin`. Run
+`python3 -B tests/gpu3d/swap.py swap.bin` for the copy and swap times, when each swap passed the GPU against its flip,
+and what sits on the GPU between a UI frame and the next render. `test_swap.py` has the host checks.
+
+The swap log uses record 49 for two independent rings. Slots 0 and 1 belong to the renderer even if a UI
+pickup is pending when the rings drain. Use slot 119 as the end of UI work. Slot 117 comes after the flush
+and can still contain an unwritten timestamp when read.
+
+### Comparing MSAA pacing at all three scales
+
+Build with `python3 -B tests/gpu3d/build-logger.py --parity`. Load the stationary Black 2 overworld and
+leave it running through the 2×, 3× and 4× phases. Each phase has 120 warmup frames and four 360-frame
+blocks in ABBA order. A uses the usual presentation and B combines hold with speculative clearing.
+After “Pacing test complete” and three more seconds, retrieve `/wiiu/apps/maelle/parity.bin` before
+relaunching. Run `python3 -B tests/gpu3d/parity.py parity.bin`. Record 51 tags each render with the session,
+frame counter, actual scale, active MSAA and trial, reuse and issue flags. Counts omit ten frames at
+each block edge, so a clear can be issued outside the measured window and reused inside it.
+
+At 2× check single-refresh misses. At 4× compare the full interval distribution since a frame may need
+more than two refreshes even at steady speed. Check active MSAA coverage, missing flips, skips and speed
+before interpreting changes. Use a separate run for moving gameplay. The test measures timing, not pixels.
+
+### Isolating hold and preclear at 4× MSAA
+
+Build with `python3 -B tests/gpu3d/build-logger.py --fourway`. Load the same stationary Black 2 overworld
+state. Leave it uninterrupted until “Pacing test complete” plus three seconds, about 3½ minutes at 29 FPS.
+Retrieve `/wiiu/apps/maelle/fourway.bin` and run `python3 -B tests/gpu3d/fourway.py fourway.bin`.
+
+After a 120-frame warmup, four rounds run ABDC, BCAD, CDBA and DACB. A is stock, B holds duplicates,
+C preclears only and D combines both. Each block contains 360 emulated frames. The report excludes ten
+frames from either end. Every treatment appears once at each position and follows every other treatment
+once within rounds. The final rows compare paired blocks within rounds. Tail changes are percentage points
+of fresh flip intervals above 41.7 ms. Check the spread and sign across rounds before interpreting a mean.
+
+Record 21 flags use bits 0–1 for the treatment, bit 2 for a hold attempt, bit 3 for the hold-capable
+build and bits 4–5 for queue depth immediately before the initial poll. Record 53 tags each render
+with its session, frame counter, scale, MSAA bit, treatment and clear reuse/issue bits. Record 52
+marks UI start on the GPU. Records 54–56 mark the first renderer command (including an early clear),
+the end of rendering and a speculative clear start. The next render reads the speculative stamp after
+its own work retires. GPU gaps measure time from render end to the next recorded GPU start at 27 MHz.
+They can include uninstrumented work and are not hardware idle counters. The test samples queue depth
+under its lock in every condition. Compare within this run to keep instrumentation costs consistent.
+
+### Production pacing checks
+
+The regular Wii U build uses the frame wait for high-resolution GPU rendering with Multisample
+selected and frame skipping off. It bypasses the wait during fast-forward and while clearing a
+blank screen. Speculative clears require tiled MSAA targets, GPU overlap, a non-bitmap background,
+polygons to draw and no frame skipping. A changed scale, color, depth or stencil forces a fresh clear.
+
+The logger disables the production defaults in its temporary source tree so that control blocks
+keep their original behavior. Hold and preclear trials invoke the production wait and clear logic
+according to the selected schedule. Run `python3 -B -m unittest discover -s tests/gpu3d` for the
+host checks. The MSAA test compiles the wait and clear branches using a host C++17 compiler and
+stub GX2 calls. Timing and final image quality still require a console.
+
+### Manual scale changes
+
+Build with `python3 -B tests/gpu3d/build-logger.py --switches`. This trace keeps the regular settings,
+pause menu, frame wait and speculative clear. Play Mario Kart DS with MSAA for about 20 seconds each
+at 2×, 3× and 4×. Switch back to 2× for at least 30 seconds. Pause and resume once at the same scale,
+then play another 15 seconds. There is no automatic end. Retrieve `/wiiu/apps/maelle/switches.bin`
+before relaunching and run `python3 -B tests/gpu3d/switches.py switches.bin`. Session numbers advance
+on core start. The report separates frames 5–64 after resume from steady gameplay. Compare polygon
+counts, actual UI and GPU scale, MSAA, tiled targets, reuse, audio catch-up, queue depth and fresh flips.

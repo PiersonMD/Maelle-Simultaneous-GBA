@@ -12,9 +12,16 @@ modes = parser.add_mutually_exclusive_group()
 modes.add_argument('--layers', action='store_true', help='Compare alpha and stencil changes against stock draws')
 modes.add_argument('--race', action='store_true', help='Compare mixed-scene stencil handling during gameplay')
 modes.add_argument('--scales', action='store_true', help='Compare 2x/3x rendering across all AA modes')
+modes.add_argument('--hold', action='store_true', help='Test skipping repeated frame submissions at 3x MSAA')
+modes.add_argument('--timeline', action='store_true', help='Hold test with GPU timestamps for UI steps and 3D renders')
+modes.add_argument('--probe', action='store_true', help='Timeline test with CPU stage times and thread CPU use per render')
+modes.add_argument('--swap', action='store_true', help='Probe test with GPU stamps around the UI swap and the early clear')
+modes.add_argument('--parity', action='store_true', help='Compare hold plus preclear against stock at 2x/3x/4x MSAA')
+modes.add_argument('--fourway', action='store_true', help='Isolate hold and preclear effects at 4x MSAA')
+modes.add_argument('--switches', action='store_true', help='Trace manual scale changes with production settings')
 args = parser.parse_args()
 trial = args.layers or args.race
-name = next((mode for mode in ('scales', 'race', 'layers') if getattr(args, mode)), 'overdraw')
+name = next((mode for mode in ('scales', 'hold', 'timeline', 'probe', 'swap', 'parity', 'fourway', 'switches', 'race', 'layers') if getattr(args, mode)), 'overdraw')
 
 root = Path(__file__).resolve().parents[2]
 out = root / 'build-wiiu-benchmark'
@@ -71,10 +78,36 @@ with tempfile.TemporaryDirectory(prefix='maelle-overdraw-') as temp:
     gpu.write_text('#include <cstdint>\nnamespace FrameLog { void renderTime(uint32_t, uint32_t, uint32_t); }\n' + gpu.read_text())
     if trial:
         change('gpu3d_wiiu.cpp', ('FrameLog::renderTime(uint32_t(OSGetSystemTick()) - renderStart, scale3D |', 'FrameLog::renderTime(elapsed, trialFlags | scale3D |'))
-    # Keep baselines independent of saved settings: no frame hold and no speculative MSAA clears.
-    change('console_ui.cpp', ('''    holdFrames = !core->gbaMode && Settings::hardware3D && Gpu3DRenderer::hardware &&
+    if args.switches:
+        from switches_build import switches
+        switches(change)
+    else:
+        # Keep historical baselines independent of saved settings. The pacing trials select
+        # the production wait and clear paths explicitly in their treatment blocks.
+        change('console_ui.cpp', ('''    holdFrames = !core->gbaMode && Settings::hardware3D && Gpu3DRenderer::hardware &&
         Settings::gpuAntiAlias == 1 && Settings::scale3D() > 1 && !Settings::frameskip;''', '    holdFrames = false;'))
-    change('gpu3d_wiiu.cpp', ('bool preclear = canClearEarly && !Settings::frameskip;', 'bool preclear = false;'))
+        change('gpu3d_wiiu.cpp', ('bool preclear = canClearEarly && !Settings::frameskip;', 'bool preclear = false;'))
+    if args.fourway or args.parity or args.hold or args.timeline or args.probe or args.swap:
+        from pacing_build import instrument
+        instrument(change)
+    if args.timeline or args.probe or args.swap:
+        from timeline_build import timeline
+        timeline(change)
+    if args.probe or args.swap:
+        from probe_build import probe
+        probe(change)
+    if args.swap:
+        from swap_build import swap
+        swap(change)
+    if args.fourway or args.parity:
+        from preclear_build import preclear
+        preclear(change)
+    if args.parity:
+        from parity_build import parity
+        parity(change)
+    if args.fourway:
+        from fourway_build import fourway
+        fourway(change)
     if args.scales:
         from scale_build import instrument
         instrument(work, change)
