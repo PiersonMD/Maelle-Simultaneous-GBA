@@ -73,7 +73,7 @@ extern const uint8_t gpu3d_color_gsh[], gpu3d_modulate_gsh[], gpu3d_decal_gsh[],
 
 extern const uint8_t gpu3d_depth_color_gsh[], gpu3d_depth_modulate_gsh[],
     gpu3d_depth_band_modulate_gsh[], gpu3d_depth_fill_gsh[],
-    gpu3d_lite_modulate_gsh[], gpu3d_lite_band_modulate_gsh[];
+    gpu3d_aa_tiled_gsh[], gpu3d_lite_modulate_gsh[], gpu3d_lite_band_modulate_gsh[];
 
 std::mutex gx2Mutex;
 
@@ -334,7 +334,7 @@ private:
     static const uint32_t MAX_EDGE_INDICES = 2048 * 10 * 2; // Enough for every edge of the most polygons
 
     WHBGfxShaderGroup groups[13];
-    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{}, liteMod[2]{};
+    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{}, tiledAA{}, liteMod[2]{};
     // The textured shaders for polygons cut into bands, indexed like groups: modulate, decal, translucent modulate, and
     // toon or highlight shading and its translucent version at 7 and 12
     WHBGfxShaderGroup bandGroups[13];
@@ -510,6 +510,7 @@ bool Gpu3DWiiU::init() {
     if (!WHBGfxLoadGFDShaderGroup(&depthColor, 0, gpu3d_depth_color_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&depthMod[0], 0, gpu3d_depth_modulate_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&depthMod[1], 0, gpu3d_depth_band_modulate_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&tiledAA, 0, gpu3d_aa_tiled_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&depthFill, 0, gpu3d_depth_fill_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&liteMod[0], 0, gpu3d_lite_modulate_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&liteMod[1], 0, gpu3d_lite_band_modulate_gsh)) return false;
@@ -1192,18 +1193,24 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     GX2ColorBuffer frameColor = view.colorBuffer, frameNative = view.nativeBuffer;
     GX2Texture colorRead = scale3D > 1 ? view.colorTexture : view.colorTextureNative;
     uint32_t *target = renderer->getHardwareTarget();
-    bool tiled = false;
+    bool tiled = false, fastDraws = false;
 #if !defined(GPU_CRC) && !defined(GPU_DUMP) && !defined(FRAME_CAPTURE)
-    if (scale3D > 1 && target && !dsAntiAlias &&
+    // Compact attributes can round coverage below zero. Keep the packed shader's
+    // rounding in that case, since writing RGBA8 first would clamp it too early.
+    bool tiledAAReady = !dsAntiAlias || (gpuEdges && !compact);
+    if (scale3D > 1 && target && tiledAAReady &&
             frameColor.surface.imageSize <= Gpu::maxHiResPixels * sizeof(uint32_t) &&
             frameNative.surface.pitch == 256 && frameNative.surface.imageSize <= 256 * 192 * sizeof(uint32_t) &&
             !((uintptr_t)target & (frameColor.surface.alignment - 1)) &&
             !((uintptr_t)Gpu::nativeImage(target) & (frameNative.surface.alignment - 1)) &&
             renderer->reserveTiledTarget()) {
         tiled = true;
-        frameColor.surface.image = colorRead.surface.image = target;
+        // DS AA reads the original colors while writing the pooled image.
+        if (!dsAntiAlias) frameColor.surface.image = colorRead.surface.image = target;
         frameNative.surface.image = Gpu::nativeImage(target);
     }
+    // The packed DS AA path can use the same draw optimizations.
+    fastDraws = tiled || (scale3D > 1 && dsAntiAlias);
 #endif
     GX2Texture &attribRead = compact ? (scale3D > 1 ? view.attribCompactTexture : view.attribCompactTextureNative) : attribFull;
     float attribEncode[8] = { 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1257,9 +1264,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // With MAX alpha blending over a transparent clear, full alpha identifies solid pixels.
     // Only use this for ordinary modulated or untextured draws. Wireframes with indexed alpha
     // aren't split into two draws and can leave full alpha without setting the solid flag.
-    bool depthEligible = fillCracks && compact && view.crackDepth.surface.image;
+    // DS AA needs both coverage and depth, even without edge marking.
+    bool depthEligible = !dsAntiAlias && fillCracks && compact && view.crackDepth.surface.image;
     bool trackClear = false;
-    if (tiled && !msaa && clearUnblended && blending && (wBuffer || clearDepth == 0x7FFF)) {
+    if (fastDraws && !msaa && clearUnblended && blending && (wBuffer || clearDepth == 0x7FFF)) {
         for (int i = 0; i < polygonCount; ++i) {
             const _Polygon &p = polygons[i];
             if (p.mode == 3 || p.depthTestEqual) {
@@ -1378,10 +1386,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
     // Strict depth rejects a second visit to full-alpha texels. A transparent
     // clear also needs the stencil bit that tracks untouched pixels.
-    bool fastSplit = tiled && !msaa && blending && !fog && (trackClear || !clearUnblended);
+    bool fastSplit = fastDraws && !msaa && blending && !fog && (trackClear || !clearUnblended);
     bool depthOnly = fastSplit && trackClear && depthEligible;
     // Full alpha passes every DS reference except 31.
-    bool opaquePass = tiled && alphaMin < 1.0f;
+    bool opaquePass = fastDraws && alphaMin < 1.0f;
     bool marksDirty = false;
     bool alphaDisabled = false;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
@@ -1573,7 +1581,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // With color and depth writes off and the depth test set to ALWAYS, replay
     // short groups to erase their marks without touching the rest of the screen.
     auto eraseMasks = [&]() {
-        if (!tiled || trackClear || marksLost || masksFirst >= masksEnd || masksEnd - masksFirst > 4)
+        if (!fastDraws || trackClear || marksLost || masksFirst >= masksEnd || masksEnd - masksFirst > 4)
             return false;
         uint32_t total = 0;
         for (size_t i = masksFirst; i < masksEnd; ++i) {
@@ -1653,7 +1661,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
 
         // The pass clear already reset bit 7 unless a previous draw used it.
-        bool needReset = !tiled || marksDirty;
+        bool needReset = !fastDraws || marksDirty;
         marksDirty |= draw.shadow || equalMarks || (clearUnblended && draw.translucent);
 
         // Most draws take the plain path below, and in scenes of many small textured polygons, like Bowser's Inside
@@ -3018,19 +3026,23 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
 
         if (dsAntiAlias && !msaa) {
-            // Blend partly covered pixels with the color behind them, after edge marking and fog like the DS, and
-            // pack the results straight into the packed buffer, since neighbors are read
+            // Blend partly covered pixels after edge marking and fog. Write to a separate
+            // surface so every neighbor lookup still sees the original colors.
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                 frameColor.surface.image, frameColor.surface.imageSize);
             if (!gpuEdges && !fog)
                 GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                     attribTarget1.surface.image, attribTarget1.surface.imageSize);
-            packed = true;
+            packed = !tiled;
+            if (tiled) {
+                output = view.colorBuffer;
+                output.surface.image = target;
+            }
             GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
             WHBGfxShaderGroup &group = groups[6];
             GX2SetFetchShader(&group.fetchShader);
             GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(group.pixelShader);
+            GX2SetPixelShader(tiled ? tiledAA.pixelShader : group.pixelShader);
             GX2SetPixelTexture(&attribRead, 0);
             GX2SetPixelSampler(&samplers[0], 0);
             GX2SetPixelTexture(&colorRead, 1);
@@ -3050,6 +3062,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS);
             GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+            if (tiled) colorRead.surface.image = target;
             HB_LAP(HB_GPU_PASS_AA_US);
         }
 
