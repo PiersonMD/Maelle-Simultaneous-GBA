@@ -721,12 +721,16 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
             hiResScreens = screens3D;
             hiResShift = shift3D;
             captureData = captured;
-            hiResTexture = hiRes3D ? createHiResTexture(hiRes, !core->gpu.lastHiResOnGpu) : nullptr;
+            hiResTiled = hiRes && core->gpu.lastHiResTiled;
+            hiResTexture = hiResTiled ? createTiled3DTexture(hiRes, scale3D) :
+                hiRes3D ? createHiResTexture(hiRes, !core->gpu.lastHiResOnGpu) : nullptr;
             // A capture's frame is usually the last frame's 3D, flushed when it was shown, or this frame's, flushed just now
             // Its source is the last frame, which was flushed when it was shown too; engine A's half of it says which
             // pixels the capture had 3D on, or every pixel did when it has none
-            hiResCaptureTexture = (hiRes3D && captured.hiRes) ? createHiResTexture(captured.hiRes,
-                captured.hiRes != lastHiRes && captured.hiRes != hiRes) : nullptr;
+            hiResCaptureTexture = nullptr;
+            if (hiRes3D && captured.hiRes)
+                hiResCaptureTexture = captured.tiled ? createTiled3DTexture(captured.hiRes, scale3D) :
+                    createHiResTexture(captured.hiRes, captured.hiRes != lastHiRes && captured.hiRes != hiRes);
             captureSourceTexture = !hiResCaptureTexture ? nullptr : !captured.source ? allSource3D :
                 createPackedTexture(&captured.source[captured.sourceHalf * 256 * 192], 256, 192, captured.source != packedData);
             if (hiResCaptureTexture && !captureSourceTexture) {
@@ -2976,6 +2980,10 @@ StateImage ConsoleUI::captureScreens() {
     // The GPU can have written these frames, so drop any of them the CPU's cache has from before
     if (packed) DCFlushRange(packed, 256 * height * sizeof(uint32_t));
     int scale3D = core->gpu3DRenderer.getScale();
+    if (hiRes && hiResTiled) {
+        hiRes = Gpu::nativeImage(hiRes);
+        scale3D = 1;
+    }
     if (hiRes) DCFlushRange(hiRes, 256 * 192 * scale3D * scale3D * sizeof(uint32_t));
 
     auto pixel = [&](int x, int y) -> uint32_t {
@@ -4110,6 +4118,7 @@ bool ConsoleUI::createCore() {
         else {
             core = new Core(ndsPath, gbaPath);
         }
+        core->gpu.acceptsTiled3D = tiledReady;
         blankScreens = true;
 
         // Let the user know if the ROM is read from the SD card instead of RAM, which can stutter

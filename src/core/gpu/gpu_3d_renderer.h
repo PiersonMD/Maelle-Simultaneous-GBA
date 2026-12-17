@@ -98,7 +98,8 @@ public:
     uint32_t *getHardwareTarget() { return hardwareTarget; }
     void hardwareReadsDone() { hardwareReading.store(false); }
     void finishSoftwareFrame();
-    uint32_t *shareHardwareFrame();
+    bool reserveTiledTarget();
+    uint32_t *shareHardwareFrame(bool &tiled);
     void forgetHardwareRows(int first, int count);
 #ifdef FRAME_CAPTURE
     uint32_t captureId = 0; // The current 3D frame's ID for frame capture
@@ -133,6 +134,7 @@ private:
     uint32_t *hardwareBuffer = nullptr; // Where a hardware renderer leaves its frames instead, with rows stride pixels apart
     uint32_t *hardwareNative = nullptr; // Where it also leaves high-res frames at the DS's resolution, with lines 256 apart
     void releaseTarget();
+    uint32_t *tiledTarget = nullptr; // Reserved pool reference, never read as linear scanlines
     uint32_t *hardwareTarget = nullptr; // Pooled output held until the next render, shared with the UI
     std::atomic<bool> hardwareReading{false}; // Whether the hardware renderer is still reading VRAM for the current frame
 

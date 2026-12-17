@@ -81,7 +81,7 @@
 #define NO_INVALIDATE GX2RResourceFlags(GX2R_RESOURCE_DISABLE_CPU_INVALIDATE | GX2R_RESOURCE_DISABLE_GPU_INVALIDATE)
 extern const uint8_t shader_wiiu_gsh[];
 extern const uint8_t screen_wiiu_gsh[];
-extern const uint8_t screen_packed_wiiu_gsh[];
+extern const uint8_t screen_packed_wiiu_gsh[], screen_tiled_wiiu_gsh[];
 extern const uint8_t screen_capture_wiiu_gsh[];
 extern const uint8_t screen_gba_wiiu_gsh[];
 extern const uint8_t screen_blend_wiiu_gsh[];
@@ -111,6 +111,7 @@ bool scanned;
 
 WHBGfxShaderGroup group;
 WHBGfxShaderGroup screenGroup; // Builds high-res screens, from native ones with high-res 3D over them
+WHBGfxShaderGroup tiledGroup; // Read the renderer's RGBA8 target directly
 WHBGfxShaderGroup packedGroup; // The same from the core's packed native frames, converting their colors too
 WHBGfxShaderGroup captureGroup; // The same for a screen showing a captured 3D frame, with high-res 3D where it was 3D
 WHBGfxShaderGroup gbaGroup; // Builds the GBA screen from the core's 15-bit frames, converting their colors
@@ -709,19 +710,24 @@ void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResSc
         GX2SetScissor(0, 0, target.surface.width, target.surface.height);
         GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
         bool captureShader = (packed && hasCapture && captureSource);
-        WHBGfxShaderGroup &screenShaders = captureShader ? captureGroup : shaders;
+        bool tiled = (hasHiRes && hiResTiled) || (captureShader && captureData.tiled);
+        WHBGfxShaderGroup &screenShaders = tiled ? tiledGroup : captureShader ? captureGroup : shaders;
         GX2SetFetchShader(&screenShaders.fetchShader);
         GX2SetVertexShader(screenShaders.vertexShader);
         GX2SetPixelShader(screenShaders.pixelShader);
         GX2SetPixelTexture((GX2Texture*)(i ? bottom : top), screenShaders.pixelShader->samplerVars[0].location);
         GX2SetPixelSampler(&samplers[0], screenShaders.pixelShader->samplerVars[0].location);
         GX2Texture *screenHiRes = (GX2Texture*)(hasHiRes ? hiRes : hasCapture ? hiResCapture : blankHiRes);
-        float offset[] = { hasHiRes ? hiResShift / 256.0f : hasCapture ? hiResCaptureShift / 256.0f : 0.0f, 0, 0, 0 };
+        float offset[] = { hasHiRes ? hiResShift / 256.0f : hasCapture ? hiResCaptureShift / 256.0f : 0.0f,
+            captureShader ? 1.0f / 16 : 1.0f / 8, 0, 0 };
         GX2SetPixelUniformReg(0, 4, offset);
         GX2SetPixelTexture(screenHiRes, screenShaders.pixelShader->samplerVars[1].location);
         GX2SetPixelSampler(&samplers[0], screenShaders.pixelShader->samplerVars[1].location);
-        if (captureShader) {
-            GX2SetPixelTexture((GX2Texture*)captureSource, screenShaders.pixelShader->samplerVars[2].location);
+        if (captureShader || tiled) {
+            // Live pixels have bit 26 in the screen itself. Captures check
+            // bit 27 on screen and bit 26 in the original source.
+            void *source = captureShader ? captureSource : (i ? bottom : top);
+            GX2SetPixelTexture((GX2Texture*)source, screenShaders.pixelShader->samplerVars[2].location);
             GX2SetPixelSampler(&samplers[0], screenShaders.pixelShader->samplerVars[2].location);
         }
         GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
@@ -854,7 +860,16 @@ static void shaderTest() {
     const char *names[] = { "2D pixels", "3D pixels without high-res 3D", "High-res 3D over 3D pixels", "GBA pixels",
         "Captured 2D pixels", "Captured 3D pixels without high-res 3D", "High-res 3D over captured 3D pixels" };
     uint32_t failed = 0;
-    for (int pass = 0; pass < 7; pass++) {
+    for (int test = 0; test < 14; test++) {
+        bool tiled = test >= 7;
+        int pass = test % 7;
+        if (tiled && pass == 3) continue;
+        if (tiled && !ConsoleUI::tiledReady) {
+            fprintf(file, "Tiled shader failed to load\n");
+            failed++;
+            break;
+        }
+        if (tiled) fprintf(file, "Tiled RGBA8: ");
         // The color under test is always the pixel's index; high-res alphas cycle through 1-63
         for (uint32_t i = 0; i < size * size; i++) {
             uint32_t junk = testHash(i), other = testHash(i + 0x12345);
@@ -888,6 +903,12 @@ static void shaderTest() {
                 native[i] = (i & 0x7FFF) | (junk & 0xFFFF8000);
                 hiRes[i] = other;
             }
+            if (tiled) {
+                // Inverse of the packer's top six bits, with random low bits.
+                uint32_t c = hiRes[i];
+                hiRes[i] = ((c & 63) << 26) | (((c >> 6) & 63) << 18) |
+                    (((c >> 12) & 63) << 10) | (((c >> 18) & 63) << 2) | (junk & 0x03030303);
+            }
         }
         memset(target.surface.image, 0, target.surface.imageSize);
         DCFlushRange(target.surface.image, target.surface.imageSize);
@@ -902,7 +923,7 @@ static void shaderTest() {
 
         // Draw it like composeScreens does, or composeGbaScreen for GBA pixels though across the whole target, and
         // wait for the GPU
-        WHBGfxShaderGroup &shaders = (pass == 3) ? gbaGroup : (pass > 3) ? captureGroup : packedGroup;
+        WHBGfxShaderGroup &shaders = tiled ? tiledGroup : (pass == 3) ? gbaGroup : (pass > 3) ? captureGroup : packedGroup;
         gx2Mutex.lock();
         GX2SetContextState(composeState);
         GX2SetViewport(0, 0, size, size, 0, 1);
@@ -916,7 +937,7 @@ static void shaderTest() {
         GX2SetVertexShader(shaders.vertexShader);
         GX2SetPixelShader(shaders.pixelShader);
         if (pass != 3) {
-            float offset[] = { 0, 0, 0, 0 }; // High-res 3D read where it is, as for a 3D layer that isn't scrolled
+            float offset[] = { 0, pass > 3 ? 1.0f / 16 : 1.0f / 8, 0, 0 }; // High-res 3D read where it is, as for a 3D layer that isn't scrolled
             GX2SetPixelUniformReg(0, 4, offset);
         }
         GX2SetAttribBuffer(0, sizeof(composePositions), 2 * sizeof(float), composePositions);
@@ -929,8 +950,8 @@ static void shaderTest() {
             GX2SetPixelTexture((GX2Texture*)hiResTexture, shaders.pixelShader->samplerVars[1].location);
             GX2SetPixelSampler(&samplers[0], shaders.pixelShader->samplerVars[1].location);
         }
-        if (pass > 3) {
-            GX2SetPixelTexture((GX2Texture*)sourceTexture, shaders.pixelShader->samplerVars[2].location);
+        if (pass > 3 || tiled) {
+            GX2SetPixelTexture((GX2Texture*)(pass > 3 ? sourceTexture : nativeTexture), shaders.pixelShader->samplerVars[2].location);
             GX2SetPixelSampler(&samplers[0], shaders.pixelShader->samplerVars[2].location);
         }
         GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
@@ -1859,6 +1880,12 @@ int runUi(int, void *) {
     WHBGfxInitShaderAttribute(&packedGroup, "tex_coords", 1, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
     WHBGfxInitShaderAttribute(&packedGroup, "vtx_color", 2, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
     WHBGfxInitFetchShader(&packedGroup);
+    if (WHBGfxLoadGFDShaderGroup(&tiledGroup, 0, screen_tiled_wiiu_gsh)) {
+        WHBGfxInitShaderAttribute(&tiledGroup, "position", 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
+        WHBGfxInitShaderAttribute(&tiledGroup, "tex_coords", 1, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
+        WHBGfxInitShaderAttribute(&tiledGroup, "vtx_color", 2, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
+        ConsoleUI::tiledReady = WHBGfxInitFetchShader(&tiledGroup);
+    }
     WHBGfxLoadGFDShaderGroup(&captureGroup, 0, screen_capture_wiiu_gsh);
     WHBGfxInitShaderAttribute(&captureGroup, "position", 0, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);
     WHBGfxInitShaderAttribute(&captureGroup, "tex_coords", 1, 0, GX2_ATTRIB_FORMAT_FLOAT_32_32);

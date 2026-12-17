@@ -114,6 +114,7 @@ public:
     static bool screenShift; // Whether the screen textures are upscaled
 
     // With high-res 3D, the GPU draws the 3D over native screens, so the CPU doesn't have to read the 3D output
+    static inline bool hiResTiled = false;
     static uint32_t *hiResData; // The high-res 3D frame taken from the core
     static void *hiResTexture; // A texture of that frame, or a blank one when there isn't one
     static void *blankHiRes; // A blank texture for screens without high-res 3D, which shows their native 3D
@@ -178,6 +179,7 @@ public:
     static void destroyTexture(void *texture);
     static void releaseTexture(void *texture);
     static void drawFrames(void *tv, void *gamepad);
+    static inline bool tiledReady = false;
     static inline bool composeReady = false;
     static void *createHiResTexture(uint32_t *data, bool flush = true);
     static void *createPackedTexture(uint32_t *data, int width, int height, bool flush = true, bool cpuClean = false);

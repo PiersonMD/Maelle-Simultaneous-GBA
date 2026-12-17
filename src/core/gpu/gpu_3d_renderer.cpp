@@ -120,8 +120,17 @@ void Gpu3DRenderer::finishRendering() {
 }
 
 void Gpu3DRenderer::releaseTarget() {
+    core->gpu.freeHiRes3D(tiledTarget);
     core->gpu.freeHiRes3D(hardwareTarget);
-    hardwareTarget = nullptr;
+    tiledTarget = hardwareTarget = nullptr;
+}
+
+bool Gpu3DRenderer::reserveTiledTarget() {
+    // Reserve a sharing slot before drawing. If the table is full, render
+    // packed pixels so the queue can still take a linear copy.
+    if (!core->gpu.acceptsTiled3D) return false;
+    tiledTarget = Gpu::shareHiRes3D(hardwareTarget);
+    return tiledTarget != nullptr;
 }
 
 void Gpu3DRenderer::forgetHardwareRows(int first, int count) {
@@ -132,11 +141,14 @@ void Gpu3DRenderer::forgetHardwareRows(int first, int count) {
         DCInvalidateRange(&hardwareBuffer[first * stride], count * stride * sizeof(uint32_t));
 }
 
-uint32_t *Gpu3DRenderer::shareHardwareFrame() {
+uint32_t *Gpu3DRenderer::shareHardwareFrame(bool &tiled) {
     // The renderer retains a reference for scanline reads and frames without a new 3D draw.
     // If the target didn't fit the host layout, getFrame needs a separate packed copy.
+    tiled = false;
     if (!hardwareFrame) return nullptr;
     finishHardwareFrame();
+    tiled = tiledTarget != nullptr;
+    if (tiled) return Gpu::shareHiRes3D(tiledTarget);
     return hardwareBuffer == hardwareTarget ? core->gpu.shareHiRes3D(hardwareTarget) : nullptr;
 }
 

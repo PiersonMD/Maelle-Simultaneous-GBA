@@ -417,6 +417,7 @@ private:
     void freeTextures();
 public:
     void dropTextures();
+    const GX2Texture &colorLayout(int scale) const { return views[scale - 2].colorTexture; }
 };
 
 bool Gpu3DWiiU::init() {
@@ -1109,7 +1110,24 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool compact = writeAttribs && !gpuEdges && !msaa;
     GX2ColorBuffer &attribTarget1 = compact ? view.attribCompact : view.attribBuffer;
     GX2Texture &attribFull = scale3D > 1 ? view.attribTexture : view.attribTextureNative;
-    GX2Texture &colorRead = scale3D > 1 ? view.colorTexture : view.colorTextureNative;
+    // Keep the tiled colors alive for the UI. The linear native copy travels
+    // with them so the CPU can still read a displayed frame after the next draw.
+    GX2ColorBuffer frameColor = view.colorBuffer, frameNative = view.nativeBuffer;
+    GX2Texture colorRead = scale3D > 1 ? view.colorTexture : view.colorTextureNative;
+    uint32_t *target = renderer->getHardwareTarget();
+    bool tiled = false;
+#if !defined(GPU_CRC) && !defined(GPU_DUMP) && !defined(FRAME_CAPTURE)
+    if (scale3D > 1 && target && !dsAntiAlias && !msaa &&
+            frameColor.surface.imageSize <= Gpu::maxHiResPixels * sizeof(uint32_t) &&
+            frameNative.surface.pitch == 256 && frameNative.surface.imageSize <= 256 * 192 * sizeof(uint32_t) &&
+            !((uintptr_t)target & (frameColor.surface.alignment - 1)) &&
+            !((uintptr_t)Gpu::nativeImage(target) & (frameNative.surface.alignment - 1)) &&
+            renderer->reserveTiledTarget()) {
+        tiled = true;
+        frameColor.surface.image = colorRead.surface.image = target;
+        frameNative.surface.image = Gpu::nativeImage(target);
+    }
+#endif
     GX2Texture &attribRead = compact ? (scale3D > 1 ? view.attribCompactTexture : view.attribCompactTextureNative) : attribFull;
     float attribEncode[8] = { 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     if (compact) {
@@ -1258,7 +1276,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
     auto setupPass = [&](int pass) {
         bound.valid = false;
-        GX2ColorBuffer &target = pass ? view.colorBuffer : view.msaaColor;
+        GX2ColorBuffer &target = pass ? frameColor : view.msaaColor;
         GX2ColorBuffer &attribTarget = pass ? attribTarget1 : view.msaaAttribs;
         GX2DepthBuffer &depthTarget = pass ? view.depthBuffer : view.msaaDepth;
         colorMask = (pass == 0 || !msaa) ? GX2_CHANNEL_MASK_RGBA : NO_CHANNELS;
@@ -2562,8 +2580,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // permanent allocation intact for native rendering and incompatible pitches.
     GX2ColorBuffer output = view.packedBuffer;
     GX2Texture outputTexture = view.packedTexture;
-    uint32_t *target = renderer->getHardwareTarget();
-    if (target && output.surface.pitch == unsigned(width) &&
+    if (!tiled && target && output.surface.pitch == unsigned(width) &&
             output.surface.imageSize == width * height * sizeof(uint32_t) &&
             !((uintptr_t)target & (output.surface.alignment - 1))) {
         // The pool hands out clean slots, even after a software frame.
@@ -2601,7 +2618,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 // Average the multisampled colors into the color buffer, through a tiled surface the GPU can resolve to
                 if (pass == 0) {
                     GX2ResolveAAColorBuffer(&view.msaaColor, &view.resolved, 0, 0);
-                    GX2CopySurface(&view.resolved, 0, 0, &view.colorBuffer.surface, 0, 0);
+                    GX2CopySurface(&view.resolved, 0, 0, &frameColor.surface, 0, 0);
                     GX2SetContextState(state);
                     HB_LAP(HB_GPU_PASS_MSAA_US);
                 }
@@ -2662,7 +2679,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // Fill the marked pixels that are cracks from a neighbor, in both the colors and the attributes, so edge
             // marking and anti-aliasing don't treat them as edges; only cracks are written, which nothing else reads
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
+                frameColor.surface.image, frameColor.surface.imageSize);
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                 attribTarget1.surface.image, attribTarget1.surface.imageSize);
             WHBGfxShaderGroup &group = groups[10];
@@ -2799,7 +2816,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // Blend partly covered pixels with the color behind them, after edge marking and fog like the DS, and
             // pack the results straight into the packed buffer, since neighbors are read
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
+                frameColor.surface.image, frameColor.surface.imageSize);
             if (!gpuEdges && !fog)
                 GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                     attribTarget1.surface.image, attribTarget1.surface.imageSize);
@@ -2832,9 +2849,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
 
         // Pack the finished colors as the 2D engine's 3D pixels, so the CPU only has to copy them
-        if (!packed) {
+        if (!packed && !tiled) {
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
+                frameColor.surface.image, frameColor.surface.imageSize);
             GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
             WHBGfxShaderGroup &group = groups[8];
             GX2SetFetchShader(&group.fetchShader);
@@ -2853,21 +2870,22 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
 
         // Copy high-res frames down to the DS's resolution for the CPU, taking the top-left sample
-        native = (height > 192 && view.nativeBuffer.surface.pitch == 256);
+        native = (height > 192 && frameNative.surface.pitch == 256);
         if (native) {
+            GX2Texture &source = tiled ? colorRead : outputTexture;
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                output.surface.image, output.surface.imageSize);
-            GX2SetColorBuffer(&view.nativeBuffer, GX2_RENDER_TARGET_0);
-            // The copy shader subtracts 1/4 of a DS pixel. Offset the viewport so the
-            // sample lands at the center of the first scaled pixel for every resolution.
-            float offset = 0.25f - 0.5f / scale3D;
+                source.surface.image, source.surface.imageSize);
+            GX2SetColorBuffer(&frameNative, GX2_RENDER_TARGET_0);
+            // Both paths take the top-left sample. Only the copy shader already
+            // subtracts 1/4 of a DS pixel. The pack shader takes unmodified UVs.
+            float offset = (tiled ? 0.5f : 0.25f) - 0.5f / scale3D;
             GX2SetViewport(offset, offset, 256, 192, 0, 1);
             GX2SetScissor(0, 0, 256, 192);
-            WHBGfxShaderGroup &group = groups[11];
+            WHBGfxShaderGroup &group = groups[tiled ? 8 : 11];
             GX2SetFetchShader(&group.fetchShader);
             GX2SetVertexShader(group.vertexShader);
             GX2SetPixelShader(group.pixelShader);
-            GX2SetPixelTexture(&outputTexture, 0);
+            GX2SetPixelTexture(&source, 0);
             GX2SetPixelSampler(&samplers[0], 0);
             GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
                 GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
@@ -2877,7 +2895,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS);
             GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, view.nativeBuffer.surface.image, view.nativeBuffer.surface.imageSize);
+            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, frameNative.surface.image, frameNative.surface.imageSize);
         }
 
         // Write out the packed frame, then let the UI submit while the GPU finishes this frame
@@ -2919,15 +2937,15 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // The pooled target has no dirty CPU lines. Only the native copy is read by the CPU
     // on the direct path, except in builds that inspect the full output.
 #if !defined(GPU_CRC) && !defined(GPU_DUMP) && !defined(FRAME_CAPTURE)
-    if (!native || output.surface.image != target)
+    if (!tiled && (!native || output.surface.image != target))
 #endif
         DCInvalidateRange(output.surface.image, output.surface.imageSize);
     bool direct = (output.surface.pitch == unsigned(256 * std::max(2, scale3D)));
-    renderer->setHardwareBuffer(direct ? (uint32_t*)output.surface.image : nullptr);
+    renderer->setHardwareBuffer(!tiled && direct ? (uint32_t*)output.surface.image : nullptr);
     if (native)
-        DCInvalidateRange(view.nativeBuffer.surface.image, view.nativeBuffer.surface.imageSize);
-    renderer->setHardwareNative((direct && native) ? (uint32_t*)view.nativeBuffer.surface.image : nullptr);
-    if (!direct) {
+        DCInvalidateRange(frameNative.surface.image, frameNative.surface.imageSize);
+    renderer->setHardwareNative(((tiled || direct) && native) ? (uint32_t*)frameNative.surface.image : nullptr);
+    if (!tiled && !direct) {
         for (int y = 0; y < height; y++)
             if (uint32_t *line = renderer->hardwareLine(y))
                 memcpy(line, (uint32_t*)output.surface.image + y * output.surface.pitch, width * sizeof(uint32_t));
@@ -3078,6 +3096,13 @@ void initGpu3D() {
     if (gpu3D->init())
         Gpu3DRenderer::hardware = gpu3DWiiU = gpu3D;
     else delete gpu3D;
+}
+
+GX2Texture *createTiled3DTexture(uint32_t *data, int scale) {
+    // Match the exact pitch, tiling and swizzle used for this render target.
+    auto *texture = new GX2Texture(gpu3DWiiU->colorLayout(scale));
+    texture->surface.image = data;
+    return texture;
 }
 
 void dropGpu3DTextures() {

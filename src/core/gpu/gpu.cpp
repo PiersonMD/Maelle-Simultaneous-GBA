@@ -41,7 +41,7 @@ static int poolCount = 0;
 
 // A high-res slot can pass straight from one GPU frame to the next. Drop old heap
 // contents once and flush CPU-produced frames before handing them to the queue.
-static constexpr size_t hiResPixels = 256 * 192 * 4 * 4;
+static constexpr size_t hiResPixels = Gpu::maxHiResPixels + 256 * 192;
 static uint32_t *allocateFramebuffer(size_t count) {
     auto *buffer = (uint32_t*)memalign(0x1000, count * sizeof(uint32_t));
     if (buffer && count == hiResPixels) DCInvalidateRange(buffer, count * sizeof(uint32_t));
@@ -255,6 +255,7 @@ void Gpu::markHiResCapture(Buffers &buffers, bool mixed, bool swapped) {
         uint32_t *source = capture.source ? shareFramebuffer(capture.source) : nullptr;
         if (!capture.source || source) {
             buffers.captured.hiRes = shareFramebuffer(capture.hiRes);
+            buffers.captured.tiled = capture.tiled;
             buffers.captured.shift = capture.shift;
             buffers.captured.source = source;
             buffers.captured.sourceHalf = capture.sourceHalf;
@@ -286,6 +287,7 @@ void Gpu::markHiResCapture(Buffers &buffers, bool mixed, bool swapped) {
         }
         // A capture of the 3D engine's output reads the frame as it is; one of engine A's output reads it moved by the
         // 3D layer's scroll, like the screen does
+        capture.tiled = buffers.tiled;
         capture.shift = frame.from3D ? 0 : buffers.shift3D;
         capture.sourceHalf = swapped ? 0 : 1;
         capture.current ^= 1;
@@ -324,6 +326,7 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D, int *screens
     Buffers &buffers = framebuffers.front();
     lastFrameId = buffers.id;
     lastHiResOnGpu = buffers.hiResOnGpu;
+    lastHiResTiled = buffers.tiled;
 
     // When the caller takes high-res 3D frames to draw them itself, output native frames with 3D pixels marked
     int scale = std::max(2, core->gpu3DRenderer.getScale());
@@ -847,7 +850,7 @@ void Gpu::scanline355() {
                 HB_TIMER(hbHiRes);
                 EP_START(hiRes);
                 // Share the GPU's packed output, copying only for software or an incompatible surface.
-                buffers.hiRes3D = core->gpu3DRenderer.shareHardwareFrame();
+                buffers.hiRes3D = core->gpu3DRenderer.shareHardwareFrame(buffers.tiled);
                 buffers.hiResOnGpu = buffers.hiRes3D != nullptr;
                 if (!buffers.hiRes3D) {
                     int scale = core->gpu3DRenderer.getScale();

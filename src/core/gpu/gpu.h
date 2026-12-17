@@ -44,6 +44,7 @@ class Core;
 // A capture's high-res 3D frame, for pixels another screen shows from it, which getFrame hands over with bit 27 set
 // on them; for a capture of engine A's output, only pixels that showed 3D there are, which source has with bit 26
 struct CaptureOut {
+    bool tiled = false;
     uint32_t *hiRes = nullptr; // Freed with freeHiRes3D, like source
     int shift = 0; // How many DS pixels across the high-res frame is read
     uint32_t *source = nullptr; // The frame engine A's output was in, or null if every pixel came from 3D
@@ -65,9 +66,14 @@ public:
         uint32_t **packed = nullptr, int *shift3D = nullptr, CaptureOut *captured = nullptr);
     uint32_t frameNumber = 0; // Frames finished, counting ones that weren't queued, to number frames
     uint32_t lastFrameId = 0; // The number of the frame getFrame last gave
+    bool acceptsTiled3D = false; // Only the GX2 frontend consumes tiled frames
+    bool lastHiResTiled = false;
     bool lastHiResOnGpu = false; // The last high-res frame is ready for texture sampling without a CPU flush
     bool frontendGhosting = false; // Whether the caller averages frames itself for ghosting, so getFrame doesn't
     int frontendUpscale = -1; // Whether getFrame upscales frames, or -1 to do it with high-res 3D
+    // A tiled frame carries its own native packed image for scanlines and thumbnails.
+    static constexpr int maxHiResPixels = 256 * 192 * 4 * 4;
+    static uint32_t *nativeImage(uint32_t *frame) { return frame + maxHiResPixels; }
     uint32_t *newHiRes3D();
     static void freeHiRes3D(uint32_t *buffer);
     static uint32_t *shareHiRes3D(uint32_t *buffer);
@@ -122,6 +128,7 @@ private:
         uint32_t *framebuffer = nullptr;
         uint32_t *hiRes3D = nullptr;
         bool hiResOnGpu = false;
+        bool tiled = false;
         int screens3D = 0; // The screens engine A's lines went to, so the high-res 3D goes over them: bit 0 for the top
         int shift3D = 0; // How many DS pixels across the high-res 3D frame is read, for a scrolled 3D layer
         CaptureOut captured; // The high-res 3D of a capture the other screen shows, on pixels with bit 27
@@ -219,6 +226,7 @@ private:
     struct {
         bool mark = false; // Whether engine B tags pixels showing the last capture's 3D, see captureTag
         int current = 0; // The capture being written this frame; the other is the last one
+        bool tiled = false;
         uint32_t *hiRes = nullptr; // The last capture's high-res 3D frame
         int shift = 0; // How many DS pixels across that frame is read
         uint32_t *source = nullptr; // For a capture of engine A's output, the frame with that output, or null for 3D
