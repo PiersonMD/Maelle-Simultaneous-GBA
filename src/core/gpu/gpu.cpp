@@ -38,6 +38,9 @@ static std::mutex poolMutex;
 static uint32_t *pool[8];
 static int poolCount = 0;
 
+// High-res 3D frames take pool slots big enough for every scale, so switching scales keeps the pool
+static constexpr size_t hiResPixels = 256 * 192 * 4 * 4;
+
 // Allocate framebuffers for the frontend, aligned to cache blocks on Wii U so lines can be claimed without reading them
 static uint32_t *newFramebuffer(size_t count) {
     {
@@ -208,9 +211,8 @@ struct Rgb6Table {
 static constexpr Rgb6Table rgb6Table;
 
 uint32_t *Gpu::newHiRes3D() {
-    // Allocate a buffer for a high-res 3D frame
-    int scale = core->gpu3DRenderer.getScale();
-    return newFramebuffer(256 * 192 * scale * scale);
+    // All scales use the same pool slots. Only the active pixels are packed and flushed.
+    return newFramebuffer(hiResPixels);
 }
 
 void Gpu::freeHiRes3D(uint32_t *buffer) {

@@ -67,7 +67,7 @@ public:
     void finishTextureReads();
     uint32_t *getLine(int line);
     uint32_t *getNativeLine(int line, int &step);
-    bool hasFrame() { return (hardwareFrame && hardwareBuffer) || softwareBuffers; }
+    bool hasFrame() { return (hardwareFrame && hardwareBuffer) || framebuffer[0]; }
 
     uint16_t readDisp3DCnt() { return disp3DCnt | (ramOverflow.load() << 13); }
     void setRamOverflow() { ramOverflow.store(1); }
@@ -127,20 +127,21 @@ private:
     // Changed only while paused at V-blank.
     int scale;
     int stride;
-    void releaseBuffers();
+    void finishRendering();
     bool hardwareFrame = false; // Whether the current frame is being rendered by the hardware renderer
     int hardwareLines = 192; // How many scanlines the hardware frame has, including scaled rows
     uint32_t *hardwareBuffer = nullptr; // Where a hardware renderer leaves its frames instead, with rows stride pixels apart
     uint32_t *hardwareNative = nullptr; // Where it also leaves high-res frames at the DS's resolution, with lines 256 apart
+    void releaseTarget();
     uint32_t *hardwareTarget = nullptr; // Pooled output held until the next render, shared with the UI
     std::atomic<bool> hardwareReading{false}; // Whether the hardware renderer is still reading VRAM for the current frame
 
     // Get where a finished scanline is, which can be in the hardware renderer's own buffer
     uint32_t *lineData(int line) {
         if (hardwareFrame && hardwareBuffer) return &hardwareBuffer[line * stride];
-        return softwareBuffers ? &framebuffer[0][line * stride] : blankLine;
+        return framebuffer[0] ? &framebuffer[0][line * stride] : blankLine;
     }
-    // Allocate the software layers lazily at the game's resolution.
+    // Allocate the software layers once on first use, large enough for every scale.
     uint32_t *softwareBuffers = nullptr;
     uint32_t *framebuffer[2] = {};
     int32_t *depthBuffer[2] = {};

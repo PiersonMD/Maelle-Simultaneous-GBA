@@ -559,16 +559,10 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
     while (running) {
         if (resizeReady.load()) {
             std::lock_guard<std::mutex> guard(mutex);
-            int scale = Settings::scale3D();
-            if (resizeScreens(scale)) {
-                core->gpu.changeScale3D(scale);
-                blankScreens = true;
-            }
-            else {
-                Settings::highRes3D = core->gpu3DRenderer.getScale() - 1;
-                Settings::save();
-                showNotice("Not enough memory to change 3D resolution", 3000);
-            }
+            core->gpu.changeScale3D(Settings::scale3D());
+            // The surfaces are shared between scales. Don't blend with their previous layout.
+            composed[0] = composed[1] = composedLast[0] = composedLast[1] = nullptr;
+            blankScreens = true;
             resizeReady.store(false);
             cond.notify_all();
         }
@@ -824,7 +818,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
         HB_TIMER(hbDraw);
         startFrame(0, true);
         HB_SET(HB_UI_STAGE, 3);
-        // Build the screens at twice the size once for each new frame
+        // Build the screens at the selected scale once for each new frame
         if (compose && (update || !composed[0] || composedHigh != composeHigh))
             composeScreens(topTexture, botTexture, hiResTexture, hiResScreens, hiResShift, texPacked, composeHigh,
                 hiResCaptureTexture, captureData.shift, captureSourceTexture);
@@ -4067,7 +4061,8 @@ bool ConsoleUI::createCore() {
         }
         core = nullptr;
         dropGpu3DTextures();
-        if (!resizeScreens(Settings::scale3D())) throw ERROR_MEMORY;
+        if (!composeReady) throw ERROR_MEMORY;
+        composed[0] = composed[1] = composedLast[0] = composedLast[1] = nullptr;
         Cartridge::dropKeptRoms(ndsPath, gbaPath);
         Cartridge::ramFallback.store(false);
 
@@ -4272,7 +4267,7 @@ void ConsoleUI::runCore() {
         core->runCore();
         if (core->frameEnded.exchange(false)) {
             // A pause can happen mid-scanline. Finish the frame at the old scale, then
-            // let the UI replace its GX2 targets while both 2D engines are idle.
+            // switch to the new layout while the UI and both 2D engines are idle.
             if (resize && core->gpu.readVCount() == 192) {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (!running) break;

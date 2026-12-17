@@ -621,19 +621,20 @@ static void drawQuad(GX2Texture *texture, bool filter, GX2Texture *last = nullpt
     GX2SetPixelShader(group.pixelShader);
 }
 
-// Targets for building the screens, at twice the size and at the DS's, two for each screen to keep the last ones for
+// Views of the same targets at each scale, two for each screen to keep the last ones for
 // ghosting, with their own context state so the TV's isn't changed, and a quad covering them; the GBA screen has its
 // own at its sizes, so filtering at its edges doesn't reach past them
 GX2ContextState *composeState;
-GX2ColorBuffer composeTargets[2][2], nativeTargets[2][2], gbaTargets[2];
-GX2Texture composeTextures[2][2], nativeTextures[2][2], gbaTextures[2];
+GX2ColorBuffer composeTargets[4][2][2], gbaTargets[2];
+GX2Texture composeTextures[4][2][2], gbaTextures[2];
 int composeCurrent = 0;
 alignas(GX2_VERTEX_BUFFER_ALIGNMENT) float composePositions[] = { -1, 1, 1, 1, 1, -1, -1, -1 };
 alignas(GX2_VERTEX_BUFFER_ALIGNMENT) float composeCoords[] = { 0, 0, 1, 0, 1, 1, 0, 1 };
 alignas(GX2_VERTEX_BUFFER_ALIGNMENT) float gbaCoords[] = { 0, 0, 0.9375f, 0, 0.9375f, 1, 0, 1 }; // 240 of 256 pixels
 alignas(GX2_VERTEX_BUFFER_ALIGNMENT) float composeColors[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 
-static bool initTarget(GX2ColorBuffer &target, GX2Texture &texture, int width, int height) {
+static bool initTarget(GX2ColorBuffer &target, GX2Texture &texture, int width, int height,
+        const GX2Surface *storage = nullptr) {
     // Create a target, tiled for the GPU, which the UI draws from as a texture
     memset(&target, 0, sizeof(target));
     target.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
@@ -648,8 +649,7 @@ static bool initTarget(GX2ColorBuffer &target, GX2Texture &texture, int width, i
     target.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&target.surface);
     GX2InitColorBufferRegs(&target);
-    if (!(target.surface.image = MEMAllocFromDefaultHeapEx(target.surface.imageSize, target.surface.alignment)))
-        return false;
+    if (!bindTargetImage(target.surface, storage)) return false;
     memset(&texture, 0, sizeof(texture));
     texture.surface = target.surface;
     texture.surface.use = GX2_SURFACE_USE_TEXTURE;
@@ -660,55 +660,24 @@ static bool initTarget(GX2ColorBuffer &target, GX2Texture &texture, int width, i
 }
 
 static bool initCompose() {
-    // Create the targets for both sizes
+    // Each screen and ghosting slot has one backing image, with a different layout for each scale.
     composeState = (GX2ContextState*)MEMAllocFromDefaultHeapEx(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
     if (!composeState) return false;
     GX2SetupContextStateEx(composeState, TRUE);
     for (int i = 0; i < 2; i++) {
         for (int j = 0; j < 2; j++) {
-            if (!initTarget(composeTargets[i][j], composeTextures[i][j], 512, 384) ||
-                    !initTarget(nativeTargets[i][j], nativeTextures[i][j], 256, 192) ||
-                    (i == 0 && !initTarget(gbaTargets[j], gbaTextures[j], 240, 160)))
-                return false;
+            for (int k = 3; k >= 0; k--) {
+                const GX2Surface *storage = k == 3 ? nullptr : &composeTargets[3][i][j].surface;
+                if (!initTarget(composeTargets[k][i][j], composeTextures[k][i][j], 256 * (k + 1), 192 * (k + 1),
+                        storage)) return false;
+            }
+            if (i == 0 && !initTarget(gbaTargets[j], gbaTextures[j], 240, 160)) return false;
         }
     }
     DCFlushRange(composePositions, sizeof(composePositions));
     DCFlushRange(composeCoords, sizeof(composeCoords));
     DCFlushRange(gbaCoords, sizeof(gbaCoords));
     DCFlushRange(composeColors, sizeof(composeColors));
-    return true;
-}
-
-bool ConsoleUI::resizeScreens(int scale) {
-    int width = 256 * std::max(2, scale), height = 192 * std::max(2, scale);
-    bool resize = composeTargets[0][0].surface.width != unsigned(width);
-    GX2ColorBuffer targets[2][2] = {};
-    GX2Texture textures[2][2] = {};
-    bool ok = true;
-    if (resize) {
-        for (int i = 0; i < 2; i++)
-            for (int j = 0; j < 2; j++)
-                ok = ok && initTarget(targets[i][j], textures[i][j], width, height);
-    }
-    // The renderer waits for its last job before replacing any surfaces. Keep the
-    // current screen targets too until both allocations have succeeded.
-    if (!ok || !resizeGpu3D(scale)) {
-        for (auto &screen : targets)
-            for (auto &target : screen)
-                if (target.surface.image) MEMFreeToDefaultHeap(target.surface.image);
-        return false;
-    }
-    GX2DrawDone();
-    composed[0] = composed[1] = composedLast[0] = composedLast[1] = nullptr;
-    if (resize) {
-        for (int i = 0; i < 2; i++) {
-            for (int j = 0; j < 2; j++) {
-                MEMFreeToDefaultHeap(composeTargets[i][j].surface.image);
-                composeTargets[i][j] = targets[i][j];
-                composeTextures[i][j] = textures[i][j];
-            }
-        }
-    }
     return true;
 }
 
@@ -721,12 +690,9 @@ void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResSc
     // its own, so the other screens don't pay for telling its pixels apart
     WHBGfxShaderGroup &shaders = packed ? packedGroup : screenGroup;
     int scale = high ? core->gpu3DRenderer.getScale() : 1;
-    int width = 256 * scale, height = 192 * scale;
     composeCurrent ^= 1;
     composedHigh = high;
     GX2SetContextState(composeState);
-    GX2SetViewport(0, 0, width, height, 0, 1);
-    GX2SetScissor(0, 0, width, height);
     GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_NEVER);
     GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
     GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
@@ -736,10 +702,12 @@ void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResSc
     GX2SetAttribBuffer(1, sizeof(composeCoords), 2 * sizeof(float), composeCoords);
     GX2SetAttribBuffer(2, sizeof(composeColors), 4 * sizeof(float), composeColors);
     for (int i = 0; i < 2; i++) {
-        GX2ColorBuffer &target = (high ? composeTargets : nativeTargets)[i][composeCurrent];
-        GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
         bool hasHiRes = ((hiResScreens & (1 << i)) && hiRes);
         bool hasCapture = (!(hiResScreens & (1 << i)) && hiResCapture);
+        GX2ColorBuffer &target = composeTargets[scale - 1][i][composeCurrent];
+        GX2SetViewport(0, 0, target.surface.width, target.surface.height, 0, 1);
+        GX2SetScissor(0, 0, target.surface.width, target.surface.height);
+        GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
         bool captureShader = (packed && hasCapture && captureSource);
         WHBGfxShaderGroup &screenShaders = captureShader ? captureGroup : shaders;
         GX2SetFetchShader(&screenShaders.fetchShader);
@@ -760,7 +728,7 @@ void ConsoleUI::composeScreens(void *top, void *bottom, void *hiRes, int hiResSc
         GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
             target.surface.image, target.surface.imageSize);
         composedLast[i] = composed[i];
-        composed[i] = &(high ? composeTextures : nativeTextures)[i][composeCurrent];
+        composed[i] = &composeTextures[scale - 1][i][composeCurrent];
     }
     WHBGfxBeginRenderTV();
 }
@@ -1933,7 +1901,7 @@ int runUi(int, void *) {
     // texture's channel order reads from the word's lowest
     static uint32_t all3D = 0x00000004;
     ConsoleUI::allSource3D = ConsoleUI::createTexture(&all3D, 1, 1);
-    initCompose();
+    ConsoleUI::composeReady = initCompose();
 
     // Initialize the position buffer
     posBuffer.flags = GX2R_RESOURCE_BIND_VERTEX_BUFFER | GX2R_RESOURCE_USAGE_CPU_READ |

@@ -42,10 +42,14 @@ Gpu3DHardware *Gpu3DRenderer::hardware = nullptr;
 uint32_t Gpu3DRenderer::blankLine[256 * 4] = {};
 
 bool Gpu3DRenderer::allocBuffers() {
-    // Allocate the software renderer's buffers the first time they're needed, cleared
-    if (softwareBuffers) return true;
+    // A scale change only invalidates the previous output. The layers keep their
+    // addresses and use the active stride, including for a hardware fallback.
+    if (softwareBuffers) {
+        framebuffer[0] = softwareBuffers;
+        return true;
+    }
     // Pad each layer by 512 bytes so matching pixels don't all compete for the same cache set.
-    size_t pixels = stride * 192 * scale, layer = pixels + 128;
+    constexpr size_t pixels = 256 * 192 * 4 * 4, layer = pixels + 128;
     softwareBuffers = new (std::nothrow) uint32_t[6 * layer + pixels / 4]();
     if (!softwareBuffers) return false;
     for (int i = 0; i < 2; i++) {
@@ -86,22 +90,23 @@ void Gpu3DRenderer::finishTextureReads() {
 }
 
 Gpu3DRenderer::~Gpu3DRenderer() {
-    releaseBuffers();
+    finishRendering();
+    delete[] softwareBuffers;
 }
 
 void Gpu3DRenderer::changeScale(int newScale) {
-    releaseBuffers();
+    finishRendering();
     core->gpu3D.rescaleVertices(scale, newScale);
     scale = newScale;
     stride = 256 * std::max(2, scale);
     hardwareFrame = false;
     hardwareBuffer = hardwareNative = hardwareTarget = nullptr;
-    softwareBuffers = nullptr;
+    framebuffer[0] = nullptr;
     activeThreads = 0;
     for (auto &row : ready) row.store(3);
 }
 
-void Gpu3DRenderer::releaseBuffers() {
+void Gpu3DRenderer::finishRendering() {
     // Let a hardware frame finish, since it writes to this renderer
     finishHardwareFrame();
 
@@ -111,8 +116,12 @@ void Gpu3DRenderer::releaseBuffers() {
         delete threads[i];
     }
     threads.clear();
-    delete[] softwareBuffers;
+    releaseTarget();
+}
+
+void Gpu3DRenderer::releaseTarget() {
     core->gpu.freeHiRes3D(hardwareTarget);
+    hardwareTarget = nullptr;
 }
 
 void Gpu3DRenderer::forgetHardwareRows(int first, int count) {
@@ -446,8 +455,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         HB_TIMER(hbWait);
         finishHardwareFrame();
         HB_ADD_US(HB_EMU_3D_WAIT_US, hbWait);
-        core->gpu.freeHiRes3D(hardwareTarget);
-        hardwareTarget = nullptr;
+        releaseTarget();
         hardwareFrame = hardwareNext;
         if (hardwareFrame) {
             activeThreads = 0;
@@ -486,7 +494,7 @@ void Gpu3DRenderer::drawScanline(int line) {
     }
 
     // Draw scanlines normally when threading is disabled
-    if (activeThreads == 0 && !hardwareFrame && softwareBuffers) {
+    if (activeThreads == 0 && !hardwareFrame && framebuffer[0]) {
         for (int i = line * scale; i < (line + 1) * scale; i++) {
             drawScanline1(i);
             if (i > 0) finishScanline(i - 1);

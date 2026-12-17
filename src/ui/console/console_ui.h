@@ -178,7 +178,7 @@ public:
     static void destroyTexture(void *texture);
     static void releaseTexture(void *texture);
     static void drawFrames(void *tv, void *gamepad);
-    static bool resizeScreens(int scale);
+    static inline bool composeReady = false;
     static void *createHiResTexture(uint32_t *data, bool flush = true);
     static void *createPackedTexture(uint32_t *data, int width, int height, bool flush = true);
     static void destroyHiResTexture(void *texture);

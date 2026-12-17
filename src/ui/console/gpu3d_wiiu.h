@@ -38,4 +38,6 @@ void initGpu3D();
 // Frees the textures the GPU 3D renderer keeps, once a game's core is gone
 void dropGpu3DTextures();
 
-bool resizeGpu3D(int scale);
+// Set up the largest surface first. Smaller views borrow its storage with their own pitch and tiling.
+struct GX2Surface;
+bool bindTargetImage(GX2Surface &surface, const GX2Surface *storage);

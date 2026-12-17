@@ -258,7 +258,7 @@ static int fanScores(int size, PolygonFloats &p, float (&score)[10]) {
     return best;
 }
 
-// Build replacement targets separately so a failed allocation leaves the game playable.
+// GX2 descriptors for one scale. Only the largest layout owns memory.
 struct RenderTargets {
     GX2ColorBuffer colorBuffer{};
     GX2ColorBuffer attribBuffer; // Per-pixel attributes of solid polygons, for edge marking and fog
@@ -274,19 +274,33 @@ struct RenderTargets {
     GX2ColorBuffer nativeBuffer; // High-res frames' packed pixels that the CPU reads, at the DS's resolution
     GX2DepthBuffer depthBuffer;
 
-    bool allocate(int scale);
+    GX2ColorBuffer msaaColor{}; // Multisampled buffers, which anti-aliasing draws the polygons into and averages down
+    GX2ColorBuffer msaaAttribs{}; // Never kept, but render targets drawn together have to be multisampled alike
+    GX2DepthBuffer msaaDepth{};
+    GX2Surface resolved{}; // The averaged colors, before they're copied to the linear color buffer
+
+    bool init(int scale, const RenderTargets *storage);
+    bool initMultisampling(const RenderTargets *storage);
+    void freeMultisampling() {
+        for (auto *surface : { &msaaColor.surface, &msaaAttribs.surface, &msaaDepth.surface, &resolved })
+            free(surface->image);
+        free(msaaColor.aaBuffer);
+        free(msaaAttribs.aaBuffer);
+    }
     void release() {
         for (auto *surface : { &colorBuffer.surface, &attribBuffer.surface, &attribCompact.surface,
                 &packedBuffer.surface, &nativeBuffer.surface, &depthBuffer.surface })
-            if (surface->image) MEMFreeToDefaultHeap(surface->image);
+            free(surface->image);
     }
 };
 
-class Gpu3DWiiU: public Gpu3DHardware, private RenderTargets {
+class Gpu3DWiiU: public Gpu3DHardware {
 public:
     bool init();
-    bool resize(int scale);
-    bool initMultisampling();
+    ~Gpu3DWiiU() override {
+        if (msaaState == 1) views[2].freeMultisampling();
+        views[2].release();
+    }
     void render(Gpu3DRenderer *renderer) override;
 
 private:
@@ -323,10 +337,7 @@ private:
     GX2Texture whiteTexture; // A white texel, for toon and highlight polygons without a texture
     GX2Texture fogTexture; // The fog density for each depth / 0x200, from 0 to 128
     uint8_t fogSettings[35] = {}; // The fog table, offset and shift the densities were made from
-    GX2ColorBuffer msaaColor{}; // Multisampled buffers, which anti-aliasing draws the polygons into and averages down
-    GX2ColorBuffer msaaAttribs{}; // Never kept, but render targets drawn together have to be multisampled alike
-    GX2DepthBuffer msaaDepth{};
-    GX2Surface resolved{}; // The averaged colors, before they're copied to the linear color buffer
+    RenderTargets views[3]{}; // 2x (also native), 3x and 4x share the largest view's images
     int msaaState = 0; // 0 until the multisampled buffers are first needed, then 1 if they were made or -1 if not
     GpuVertex *vertices = nullptr;
     RowRecord *rowRecords = nullptr;
@@ -482,7 +493,9 @@ bool Gpu3DWiiU::init() {
         GX2InitSamplerClamping(&samplers[i], modes[i % 3], modes[i / 3], GX2_TEX_CLAMP_MODE_CLAMP);
     }
 
-    if (!resize(2)) return false;
+    // Reserve the images before a ROM or its texture cache can fragment the heap.
+    for (int i = 2; i >= 0; i--)
+        if (!views[i].init(i + 2, i == 2 ? nullptr : &views[2])) return false;
 
     // Create the toon color texture and a white one, which are small textures like the edge colors
     auto smallTexture = [](GX2Texture &texture, uint32_t width, uint32_t height = 1,
@@ -561,10 +574,7 @@ bool Gpu3DWiiU::init() {
     edgeIndices = (uint16_t*)MEMAllocFromDefaultHeapEx(MAX_EDGE_INDICES * sizeof(uint16_t), GX2_INDEX_BUFFER_ALIGNMENT);
     if (!edgeIndices) return false;
     state = (GX2ContextState*)MEMAllocFromDefaultHeapEx(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
-    if (!colorBuffer.surface.image || !attribBuffer.surface.image || !attribCompact.surface.image || !edgeTexture.surface.image || !fogTexture.surface.image ||
-            !packedBuffer.surface.image || !nativeBuffer.surface.image ||
-            !depthBuffer.surface.image || !vertices || !state)
-        return false;
+    if (!edgeTexture.surface.image || !fogTexture.surface.image || !state) return false;
     GX2SetupContextStateEx(state, TRUE);
 
     // Render on a thread on the UI's core, which has to be the one that uses GX2, with priority over the UI
@@ -584,37 +594,7 @@ int Gpu3DWiiU::threadEntry(int, void *argv) {
     return 0;
 }
 
-bool Gpu3DWiiU::resize(int scale) {
-    scale = std::max(2, scale);
-    if (colorBuffer.surface.width) {
-        while (busy.load()) std::this_thread::yield();
-        if (colorBuffer.surface.width == unsigned(256 * scale)) return true;
-    }
-
-    RenderTargets next{};
-    if (!next.allocate(scale)) {
-        next.release();
-        return false;
-    }
-    if (colorBuffer.surface.width) {
-        GX2DrawDone();
-        release();
-        for (auto *surface : { &msaaColor.surface, &msaaAttribs.surface, &msaaDepth.surface, &resolved }) {
-            if (surface->image) MEMFreeToDefaultHeap(surface->image);
-            surface->image = nullptr;
-        }
-        for (auto *buffer : { &msaaColor, &msaaAttribs }) {
-            if (buffer->aaBuffer) MEMFreeToDefaultHeap(buffer->aaBuffer);
-            buffer->aaBuffer = nullptr;
-        }
-        msaaState = 0;
-    }
-
-    static_cast<RenderTargets&>(*this) = next;
-    return true;
-}
-
-bool RenderTargets::allocate(int scale) {
+bool RenderTargets::init(int scale, const RenderTargets *storage) {
     // Create the color buffer, tiled since the GPU draws to tiled surfaces much faster, clears included; dump builds
     // keep the render targets linear so the CPU can read them
 #ifdef GPU_DUMP
@@ -635,7 +615,7 @@ bool RenderTargets::allocate(int scale) {
     colorBuffer.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&colorBuffer.surface);
     GX2InitColorBufferRegs(&colorBuffer);
-    colorBuffer.surface.image = MEMAllocFromDefaultHeapEx(colorBuffer.surface.imageSize, colorBuffer.surface.alignment);
+    if (!bindTargetImage(colorBuffer.surface, storage ? &storage->colorBuffer.surface : nullptr)) return false;
 
     // Create a float buffer for the attributes, written as a second render target
     // Each pixel has the ID and flags, and the depth the DS would compare, which the shaders get by dividing the last 2
@@ -650,7 +630,7 @@ bool RenderTargets::allocate(int scale) {
     attribBuffer.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&attribBuffer.surface);
     GX2InitColorBufferRegs(&attribBuffer);
-    attribBuffer.surface.image = MEMAllocFromDefaultHeapEx(attribBuffer.surface.imageSize, attribBuffer.surface.alignment);
+    if (!bindTargetImage(attribBuffer.surface, storage ? &storage->attribBuffer.surface : nullptr)) return false;
     memset(&attribTexture, 0, sizeof(attribTexture));
     attribTexture.surface = attribBuffer.surface;
     attribTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
@@ -670,7 +650,7 @@ bool RenderTargets::allocate(int scale) {
     attribCompact.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&attribCompact.surface);
     GX2InitColorBufferRegs(&attribCompact);
-    attribCompact.surface.image = MEMAllocFromDefaultHeapEx(attribCompact.surface.imageSize, attribCompact.surface.alignment);
+    if (!bindTargetImage(attribCompact.surface, storage ? &storage->attribCompact.surface : nullptr)) return false;
     memset(&attribCompactTexture, 0, sizeof(attribCompactTexture));
     attribCompactTexture.surface = attribCompact.surface;
     attribCompactTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
@@ -702,7 +682,7 @@ bool RenderTargets::allocate(int scale) {
     packedBuffer.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&packedBuffer.surface);
     GX2InitColorBufferRegs(&packedBuffer);
-    packedBuffer.surface.image = MEMAllocFromDefaultHeapEx(packedBuffer.surface.imageSize, packedBuffer.surface.alignment);
+    if (!bindTargetImage(packedBuffer.surface, storage ? &storage->packedBuffer.surface : nullptr)) return false;
     memset(&packedTexture, 0, sizeof(packedTexture));
     packedTexture.surface = packedBuffer.surface;
     packedTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
@@ -720,7 +700,7 @@ bool RenderTargets::allocate(int scale) {
     nativeBuffer.surface.image = nullptr;
     GX2CalcSurfaceSizeAndAlignment(&nativeBuffer.surface);
     GX2InitColorBufferRegs(&nativeBuffer);
-    nativeBuffer.surface.image = MEMAllocFromDefaultHeapEx(nativeBuffer.surface.imageSize, nativeBuffer.surface.alignment);
+    if (!bindTargetImage(nativeBuffer.surface, storage ? &storage->nativeBuffer.surface : nullptr)) return false;
 
     memset(&depthBuffer, 0, sizeof(depthBuffer));
     depthBuffer.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
@@ -739,16 +719,15 @@ bool RenderTargets::allocate(int scale) {
     depthBuffer.depthClear = 1.0f;
     GX2CalcSurfaceSizeAndAlignment(&depthBuffer.surface);
     GX2InitDepthBufferRegs(&depthBuffer);
-    depthBuffer.surface.image = MEMAllocFromDefaultHeapEx(depthBuffer.surface.imageSize, depthBuffer.surface.alignment);
+    if (!bindTargetImage(depthBuffer.surface, storage ? &storage->depthBuffer.surface : nullptr)) return false;
 
-    return colorBuffer.surface.image && attribBuffer.surface.image && attribCompact.surface.image &&
-        packedBuffer.surface.image && nativeBuffer.surface.image && depthBuffer.surface.image;
+    return true;
 }
 
-bool Gpu3DWiiU::initMultisampling() {
+bool RenderTargets::initMultisampling(const RenderTargets *storage) {
     // Create the multisampled buffers for anti-aliasing, with 4 samples per pixel; color buffers also need an
     // auxiliary buffer, which starts out filled with the value that marks it as cleared
-    auto multisample = [](GX2ColorBuffer &buffer, const GX2Surface &like) {
+    auto multisample = [](GX2ColorBuffer &buffer, const GX2Surface &like, const GX2ColorBuffer *owner) {
         memset(&buffer, 0, sizeof(buffer));
         buffer.surface = like;
         buffer.surface.aa = GX2_AA_MODE4X;
@@ -759,12 +738,18 @@ bool Gpu3DWiiU::initMultisampling() {
         GX2CalcSurfaceSizeAndAlignment(&buffer.surface);
         uint32_t size, alignment;
         GX2CalcColorBufferAuxInfo(&buffer, &size, &alignment);
-        buffer.aaBuffer = MEMAllocFromDefaultHeapEx(size, alignment);
+        if (!bindTargetImage(buffer.surface, owner ? &owner->surface : nullptr)) return false;
         buffer.aaSize = size;
-        buffer.surface.image = MEMAllocFromDefaultHeapEx(buffer.surface.imageSize, buffer.surface.alignment);
-        if (!buffer.aaBuffer || !buffer.surface.image) return false;
-        memset(buffer.aaBuffer, 0xCC, size);
-        DCFlushRange(buffer.aaBuffer, size);
+        if (owner) {
+            if (size > owner->aaSize || (uintptr_t(owner->aaBuffer) & (alignment - 1))) return false;
+            buffer.aaBuffer = owner->aaBuffer;
+        }
+        else {
+            buffer.aaBuffer = memalign(alignment, size);
+            if (!buffer.aaBuffer) return false;
+            memset(buffer.aaBuffer, 0xCC, size);
+            DCFlushRange(buffer.aaBuffer, size);
+        }
         GX2InitColorBufferRegs(&buffer);
         return true;
     };
@@ -776,15 +761,15 @@ bool Gpu3DWiiU::initMultisampling() {
     msaaDepth.depthClear = 1.0f;
     GX2CalcSurfaceSizeAndAlignment(&msaaDepth.surface);
     GX2InitDepthBufferRegs(&msaaDepth);
-    msaaDepth.surface.image = MEMAllocFromDefaultHeapEx(msaaDepth.surface.imageSize, msaaDepth.surface.alignment);
+    if (!bindTargetImage(msaaDepth.surface, storage ? &storage->msaaDepth.surface : nullptr)) return false;
     memset(&resolved, 0, sizeof(resolved));
     resolved = colorBuffer.surface;
     resolved.tileMode = GX2_TILE_MODE_DEFAULT;
     resolved.image = nullptr;
     GX2CalcSurfaceSizeAndAlignment(&resolved);
-    resolved.image = MEMAllocFromDefaultHeapEx(resolved.imageSize, resolved.alignment);
-    return multisample(msaaColor, colorBuffer.surface) && multisample(msaaAttribs, attribBuffer.surface) &&
-        msaaDepth.surface.image && resolved.image;
+    if (!bindTargetImage(resolved, storage ? &storage->resolved : nullptr)) return false;
+    return multisample(msaaColor, colorBuffer.surface, storage ? &storage->msaaColor : nullptr) &&
+        multisample(msaaAttribs, attribBuffer.surface, storage ? &storage->msaaAttribs : nullptr);
 }
 
 void Gpu3DWiiU::render(Gpu3DRenderer *renderer) {
@@ -1059,6 +1044,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     lastTextureKey = 0;
 
     int scale3D = renderer->getScale();
+    RenderTargets &view = views[std::max(2, scale3D) - 2];
     int width = 256 * scale3D, height = 192 * scale3D;
     float xScale = 1.0f / (128 * scale3D), yScale = 1.0f / (96 * scale3D);
     freeTextures();
@@ -1106,18 +1092,25 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // With it, the polygons are first drawn multisampled and averaged down, and then again without color for the
     // attributes, since polygon IDs and depths can't be averaged; this isn't how the DS does it, but it smooths the
     // same edges, and more
-    if (Settings::gpuAntiAlias == 1 && !msaaState)
-        msaaState = initMultisampling() ? 1 : -1;
+    if (Settings::gpuAntiAlias == 1 && !msaaState) {
+        msaaState = 1;
+        for (int i = 2; i >= 0; i--) {
+            if (views[i].initMultisampling(i == 2 ? nullptr : &views[2])) continue;
+            views[2].freeMultisampling();
+            msaaState = -1;
+            break;
+        }
+    }
     bool msaa = (msaaState == 1) && Settings::gpuAntiAlias == 1 && (disp3DCnt & BIT(4));
 
     // Without edge marking, the attributes fit in 16 bits each: the ID and flags are scaled down, biased so they never
     // round below a whole number, and the depth is scaled down, or for W, which varies a lot more, its log is; the
     // shaders that write them get the encoding, and the ones that read them get how to undo it
     bool compact = writeAttribs && !gpuEdges && !msaa;
-    GX2ColorBuffer &attribTarget1 = compact ? attribCompact : attribBuffer;
-    GX2Texture &attribFull = scale3D > 1 ? attribTexture : attribTextureNative;
-    GX2Texture &colorRead = scale3D > 1 ? colorTexture : colorTextureNative;
-    GX2Texture &attribRead = compact ? (scale3D > 1 ? attribCompactTexture : attribCompactTextureNative) : attribFull;
+    GX2ColorBuffer &attribTarget1 = compact ? view.attribCompact : view.attribBuffer;
+    GX2Texture &attribFull = scale3D > 1 ? view.attribTexture : view.attribTextureNative;
+    GX2Texture &colorRead = scale3D > 1 ? view.colorTexture : view.colorTextureNative;
+    GX2Texture &attribRead = compact ? (scale3D > 1 ? view.attribCompactTexture : view.attribCompactTextureNative) : attribFull;
     float attribEncode[8] = { 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     if (compact) {
         attribEncode[0] = 1.0f / 256;
@@ -1265,9 +1258,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
     auto setupPass = [&](int pass) {
         bound.valid = false;
-        GX2ColorBuffer &target = pass ? colorBuffer : msaaColor;
-        GX2ColorBuffer &attribTarget = pass ? attribTarget1 : msaaAttribs;
-        GX2DepthBuffer &depthTarget = pass ? depthBuffer : msaaDepth;
+        GX2ColorBuffer &target = pass ? view.colorBuffer : view.msaaColor;
+        GX2ColorBuffer &attribTarget = pass ? attribTarget1 : view.msaaAttribs;
+        GX2DepthBuffer &depthTarget = pass ? view.depthBuffer : view.msaaDepth;
         colorMask = (pass == 0 || !msaa) ? GX2_CHANNEL_MASK_RGBA : NO_CHANNELS;
         attribs = writeAttribs && pass == 1;
         GX2SetContextState(state);
@@ -1597,8 +1590,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
                 GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
             GX2SetStencilMask(0x80, 0xFF, draw.stencil & 0x7F, 0x80, 0xFF, draw.stencil & 0x7F);
-            GX2SetTargetChannelMasks(colorMask, (attribs && draw.depthWrite) ? GX2_CHANNEL_MASK_G : NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+            GX2SetTargetChannelMasks(colorMask, !attribs ? NO_CHANNELS : draw.depthWrite ? GX2_CHANNEL_MASK_G :
+                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
             drawDraw(draw);
             return;
         }
@@ -2567,8 +2560,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool packed = false; // Whether the finished frame has been packed as the 2D engine's 3D pixels yet
     // Pack straight into the UI's pooled frame when its layout matches GX2. Keep the
     // permanent allocation intact for native rendering and incompatible pitches.
-    GX2ColorBuffer output = packedBuffer;
-    GX2Texture outputTexture = packedTexture;
+    GX2ColorBuffer output = view.packedBuffer;
+    GX2Texture outputTexture = view.packedTexture;
     uint32_t *target = renderer->getHardwareTarget();
     if (target && output.surface.pitch == unsigned(width) &&
             output.surface.imageSize == width * height * sizeof(uint32_t) &&
@@ -2607,8 +2600,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
                 // Average the multisampled colors into the color buffer, through a tiled surface the GPU can resolve to
                 if (pass == 0) {
-                    GX2ResolveAAColorBuffer(&msaaColor, &resolved, 0, 0);
-                    GX2CopySurface(&resolved, 0, 0, &colorBuffer.surface, 0, 0);
+                    GX2ResolveAAColorBuffer(&view.msaaColor, &view.resolved, 0, 0);
+                    GX2CopySurface(&view.resolved, 0, 0, &view.colorBuffer.surface, 0, 0);
                     GX2SetContextState(state);
                     HB_LAP(HB_GPU_PASS_MSAA_US);
                 }
@@ -2669,7 +2662,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // Fill the marked pixels that are cracks from a neighbor, in both the colors and the attributes, so edge
             // marking and anti-aliasing don't treat them as edges; only cracks are written, which nothing else reads
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                colorBuffer.surface.image, colorBuffer.surface.imageSize);
+                view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                 attribTarget1.surface.image, attribTarget1.surface.imageSize);
             WHBGfxShaderGroup &group = groups[10];
@@ -2702,7 +2695,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // Mark edges with a pass over the screen, once the attributes are written out where it can read them
             // Marked pixels get the edge color blended in, and other pixels are dropped
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                attribBuffer.surface.image, attribBuffer.surface.imageSize);
+                view.attribBuffer.surface.image, view.attribBuffer.surface.imageSize);
             WHBGfxShaderGroup &group = groups[4];
             GX2SetFetchShader(&group.fetchShader);
             GX2SetVertexShader(group.vertexShader);
@@ -2806,7 +2799,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // Blend partly covered pixels with the color behind them, after edge marking and fog like the DS, and
             // pack the results straight into the packed buffer, since neighbors are read
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                colorBuffer.surface.image, colorBuffer.surface.imageSize);
+                view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
             if (!gpuEdges && !fog)
                 GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                     attribTarget1.surface.image, attribTarget1.surface.imageSize);
@@ -2841,7 +2834,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // Pack the finished colors as the 2D engine's 3D pixels, so the CPU only has to copy them
         if (!packed) {
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                colorBuffer.surface.image, colorBuffer.surface.imageSize);
+                view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
             GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
             WHBGfxShaderGroup &group = groups[8];
             GX2SetFetchShader(&group.fetchShader);
@@ -2860,11 +2853,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
 
         // Copy high-res frames down to the DS's resolution for the CPU, taking the top-left sample
-        native = (height > 192 && nativeBuffer.surface.pitch == 256);
+        native = (height > 192 && view.nativeBuffer.surface.pitch == 256);
         if (native) {
             GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
                 output.surface.image, output.surface.imageSize);
-            GX2SetColorBuffer(&nativeBuffer, GX2_RENDER_TARGET_0);
+            GX2SetColorBuffer(&view.nativeBuffer, GX2_RENDER_TARGET_0);
             // The copy shader subtracts 1/4 of a DS pixel. Offset the viewport so the
             // sample lands at the center of the first scaled pixel for every resolution.
             float offset = 0.25f - 0.5f / scale3D;
@@ -2884,7 +2877,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS);
             GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, nativeBuffer.surface.image, nativeBuffer.surface.imageSize);
+            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, view.nativeBuffer.surface.image, view.nativeBuffer.surface.imageSize);
         }
 
         // Write out the packed frame, then let the UI submit while the GPU finishes this frame
@@ -2924,8 +2917,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool direct = (output.surface.pitch == unsigned(256 * std::max(2, scale3D)));
     renderer->setHardwareBuffer(direct ? (uint32_t*)output.surface.image : nullptr);
     if (native)
-        DCInvalidateRange(nativeBuffer.surface.image, nativeBuffer.surface.imageSize);
-    renderer->setHardwareNative((direct && native) ? (uint32_t*)nativeBuffer.surface.image : nullptr);
+        DCInvalidateRange(view.nativeBuffer.surface.image, view.nativeBuffer.surface.imageSize);
+    renderer->setHardwareNative((direct && native) ? (uint32_t*)view.nativeBuffer.surface.image : nullptr);
     for (int y = 0; y < height; y++) {
         if (uint32_t *line = direct ? nullptr : renderer->hardwareLine(y))
             memcpy(line, (uint32_t*)output.surface.image + y * output.surface.pitch, width * sizeof(uint32_t));
@@ -2963,8 +2956,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // They also redraw the solid polygons untextured, colored by polygon index, to see which one won each pixel,
     // and save the textures as the GPU has them
     if (frameCount % 15 == 0) {
-        std::vector<uint32_t> image((uint32_t*)colorBuffer.surface.image,
-            (uint32_t*)colorBuffer.surface.image + colorBuffer.surface.pitch * height);
+        std::vector<uint32_t> image((uint32_t*)view.colorBuffer.surface.image,
+            (uint32_t*)view.colorBuffer.surface.image + view.colorBuffer.surface.pitch * height);
         std::vector<GpuVertex> original(vertices, vertices + count);
         for (size_t k = 0; k < dumpMap.size(); k += 2) {
             uint32_t end = (k + 2 < dumpMap.size()) ? dumpMap[k + 3] : count;
@@ -2979,11 +2972,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             std::lock_guard<std::mutex> guard(gx2Mutex);
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, vertices, count * sizeof(GpuVertex));
             GX2SetContextState(state);
-            GX2ClearColor(&colorBuffer, 1.0f, 1.0f, 1.0f, 1.0f);
-            GX2ClearDepthStencilEx(&depthBuffer, depthClear, 0, GX2_CLEAR_FLAGS_BOTH);
+            GX2ClearColor(&view.colorBuffer, 1.0f, 1.0f, 1.0f, 1.0f);
+            GX2ClearDepthStencilEx(&view.depthBuffer, depthClear, 0, GX2_CLEAR_FLAGS_BOTH);
             GX2SetContextState(state);
-            GX2SetColorBuffer(&colorBuffer, GX2_RENDER_TARGET_0);
-            GX2SetDepthBuffer(&depthBuffer);
+            GX2SetColorBuffer(&view.colorBuffer, GX2_RENDER_TARGET_0);
+            GX2SetDepthBuffer(&view.depthBuffer);
             GX2SetViewport(0, 0, width, height, 0, 1);
             GX2SetScissor(0, 0, width, height);
             GX2SetRasterizerClipControlHalfZ(TRUE, FALSE, TRUE);
@@ -3004,10 +2997,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 GX2SetDepthOnlyControl(TRUE, draw.depthWrite, func);
                 drawVertices(draw.primitive(), draw.count, draw.first);
             }
-            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, colorBuffer.surface.image, colorBuffer.surface.imageSize);
+            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
             GX2DrawDone();
         }
-        DCInvalidateRange(colorBuffer.surface.image, colorBuffer.surface.imageSize);
+        DCInvalidateRange(view.colorBuffer.surface.image, view.colorBuffer.surface.imageSize);
 
         std::string path = Settings::basePath + "/gpudump" + std::to_string((frameCount / 15) % 20) + ".bin";
         {
@@ -3015,19 +3008,19 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             if (FILE *file = fopen(path.c_str(), "wb")) {
                 // Whole frames are saved, at twice the size with high-res 3D
                 uint32_t header[] = { 0x47444D32, frameCount, count, (uint32_t)draws.size(), wBuffer, (uint32_t)dumpMap.size() / 2,
-                    colorBuffer.surface.pitch, (uint32_t)sizeof(GpuDraw), (uint32_t)width, (uint32_t)height };
+                    view.colorBuffer.surface.pitch, (uint32_t)sizeof(GpuDraw), (uint32_t)width, (uint32_t)height };
                 fwrite(header, sizeof(header), 1, file);
                 fwrite(draws.data(), sizeof(GpuDraw), draws.size(), file);
                 fwrite(dumpMap.data(), 4, dumpMap.size(), file);
                 fwrite(original.data(), sizeof(GpuVertex), count, file);
                 fwrite(image.data(), 4, image.size(), file);
-                fwrite(colorBuffer.surface.image, 4, colorBuffer.surface.pitch * height, file);
+                fwrite(view.colorBuffer.surface.image, 4, view.colorBuffer.surface.pitch * height, file);
                 fwrite(software.data(), 4, software.size(), file);
                 fwrite(&disp3DCnt, 2, 1, file);
                 fwrite(&disp3DCnt, 2, 1, file);
                 for (int y = 0; y < height; y++)
                     fwrite((uint32_t*)output.surface.image + y * output.surface.pitch, 4, width, file);
-                fwrite(attribBuffer.surface.image, 8, attribBuffer.surface.pitch * height, file);
+                fwrite(view.attribBuffer.surface.image, 8, view.attribBuffer.surface.pitch * height, file);
                 for (auto &entry : textures) {
                     GX2Texture *texture = entry.second.texture;
                     if (!texture || entry.second.frame != frameCount) continue;
@@ -3076,13 +3069,24 @@ void initGpu3D() {
     Gpu3DWiiU *gpu3D = new Gpu3DWiiU();
     if (gpu3D->init())
         Gpu3DRenderer::hardware = gpu3DWiiU = gpu3D;
+    else delete gpu3D;
 }
 
 void dropGpu3DTextures() {
     if (gpu3DWiiU) gpu3DWiiU->dropTextures();
 }
 
-
-bool resizeGpu3D(int scale) {
-    return !gpu3DWiiU || gpu3DWiiU->resize(scale);
+bool bindTargetImage(GX2Surface &surface, const GX2Surface *storage) {
+    if (storage) {
+        if (surface.imageSize > storage->imageSize || (uintptr_t(storage->image) & (surface.alignment - 1)))
+            return false;
+        surface.image = storage->image;
+    }
+    else {
+        // Use the same heap as the pooled frames, leaving the default heap for GX2 and system services.
+        surface.image = memalign(surface.alignment, surface.imageSize);
+        if (!surface.image) return false;
+        DCFlushRange(surface.image, surface.imageSize);
+    }
+    return true;
 }
