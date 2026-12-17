@@ -40,14 +40,20 @@ GX2Texture *createTiled3DTexture(uint32_t *data, int scale);
 // Frees the textures the GPU 3D renderer keeps, once a game's core is gone
 void dropGpu3DTextures();
 
-// What the GPU 3D renderer's memory holds, for the About screen: its targets, made at startup for 4x, the multisampled
+// Around giving up the foreground with the core stopped: lets the GPU finish with the targets in MEM1, which the system
+// takes meanwhile, and reserves them again once it's back
+void releaseGpu3DForeground();
+void acquireGpu3DForeground();
+
+// What the GPU 3D renderer's memory holds, for the About screen: its targets, made at startup for 4x (some in MEM1), the multisampled
 // ones once Multisample has been used, and decoded textures in use and pooled for reuse, with the pool's limit, which is
 // set from the free heap when the first game runs (0 until then)
 struct Gpu3DMemory {
-    size_t targets = 0, multisample = 0, textures = 0, textureCount = 0, pooled = 0, poolLimit = 0;
+    size_t targets = 0, targetsMem1 = 0, multisample = 0, textures = 0, textureCount = 0, pooled = 0, poolLimit = 0;
 };
 Gpu3DMemory gpu3DMemory();
 
 // Set up the largest surface first. Smaller views borrow its storage with their own pitch and tiling.
 struct GX2Surface;
-bool bindTargetImage(GX2Surface &surface, const GX2Surface *storage);
+// With mem1, a new image goes in MEM1 if there's room, see Gpu3DWiiU::acquireForeground for keeping it there
+bool bindTargetImage(GX2Surface &surface, const GX2Surface *storage, bool mem1 = false);

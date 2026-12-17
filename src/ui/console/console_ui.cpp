@@ -2958,7 +2958,7 @@ void ConsoleUI::memoryMenu() {
         MenuItem("ROMs Kept in RAM", heap.romCount ? mb(heap.roms) + " (" + std::to_string(heap.romCount) + ")" : "None"),
         MenuItem("Room for a ROM", mb(heap.roomForRom)),
         MenuItem("GPU 3D", true),
-        MenuItem("Render Targets", mb(gpu.targets)),
+        MenuItem("Render Targets", mb(gpu.targets) + (gpu.targetsMem1 ? " (" + mb(gpu.targetsMem1) + " in MEM1)" : "")),
         MenuItem("Multisample Targets", gpu.multisample ? mb(gpu.multisample) : "Not made yet"),
         MenuItem("Textures", mb(gpu.textures) + " (" + std::to_string(gpu.textureCount) + ")"),
         MenuItem("Texture Pool", gpu.poolLimit ? mb(gpu.pooled) + " of " + mb(gpu.poolLimit) : "Not sized yet"),

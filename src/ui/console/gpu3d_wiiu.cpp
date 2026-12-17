@@ -78,6 +78,9 @@ extern const uint8_t gpu3d_depth_color_gsh[], gpu3d_depth_modulate_gsh[],
 
 std::mutex gx2Mutex;
 
+// WHB's MEM1 heap allocator, in libwut but not its headers
+extern "C" void *GfxHeapAllocMEM1(uint32_t size, uint32_t alignment);
+
 namespace {
 
 // The vertex layout the shaders read: clip-space position, texture coordinates and color
@@ -269,12 +272,39 @@ static int fanScores(int size, PolygonFloats &p, float (&score)[10]) {
     return best;
 }
 
+// MEM1, the GPU's 32MB of embedded memory, is much faster to draw into than MEM2, where the rest of the heap is; at 4x,
+// Pokémon Black 2's overworld took 12.9 ms of GPU time with the busiest targets in MEM2 and 9.2 ms with them in MEM1.
+// WHB keeps MEM1 as a heap for the TV's and GamePad's buffers and sets it up again each time the foreground comes back,
+// so the targets there are reserved again then, see acquireForeground
+
+// The targets reserved in MEM1, in the order they were, to reserve again in that order when the foreground comes back
+struct Mem1Block {
+    void *image;
+    uint32_t size, alignment;
+};
+static std::vector<Mem1Block> mem1Blocks;
+
+static bool isMem1Image(const void *image) {
+    for (const Mem1Block &block : mem1Blocks)
+        if (block.image == image) return true;
+    return false;
+}
+
+static void *allocMem1(uint32_t size, uint32_t alignment) {
+    // Take it from the heap's tail, away from WHB's buffers at the head; a negative alignment does that, and WHB passes
+    // it on as is, only raising alignments below 4
+    return GfxHeapAllocMEM1(size, uint32_t(-int32_t(alignment)));
+}
+
 // GX2 descriptors for one scale. Only the largest layout owns memory.
 struct RenderTargets {
     GX2ColorBuffer colorBuffer{};
     GX2ColorBuffer attribBuffer; // Per-pixel attributes of solid polygons, for edge marking and fog
     GX2Texture attribTexture; // The attributes again, for the edge marking pass to read
-    GX2ColorBuffer attribCompact; // The attributes in 16 bits each, which is faster when edge marking doesn't need more
+    // The attributes in 16 bits each, which is faster when edge marking doesn't need more; a frame uses one or the other,
+    // so it shares the full attributes' storage unless the alignment doesn't allow it (ownsCompact)
+    GX2ColorBuffer attribCompact;
+    bool ownsCompact = false;
     GX2Texture attribCompactTexture;
     GX2ColorBuffer crackDepth{}; // Depth only, sharing the compact buffer's storage
     GX2Texture crackDepthTexture{};
@@ -301,9 +331,20 @@ struct RenderTargets {
         free(msaaAttribs.aaBuffer);
     }
     void release() {
+        // MEM1 goes with WHB's heap
         for (auto *surface : { &colorBuffer.surface, &attribBuffer.surface, &attribCompact.surface,
                 &packedBuffer.surface, &nativeBuffer.surface, &depthBuffer.surface })
-            free(surface->image);
+            if ((surface != &attribCompact.surface || ownsCompact) && !isMem1Image(surface->image))
+                free(surface->image);
+    }
+
+    // Every surface here, for pointing those at an image elsewhere
+    std::vector<GX2Surface*> surfaces() {
+        return { &colorBuffer.surface, &attribBuffer.surface, &attribTexture.surface, &attribCompact.surface,
+            &attribCompactTexture.surface, &crackDepth.surface, &crackDepthTexture.surface, &colorTexture.surface,
+            &attribTextureNative.surface, &attribCompactTextureNative.surface, &colorTextureNative.surface,
+            &packedBuffer.surface, &packedTexture.surface, &nativeBuffer.surface, &depthBuffer.surface,
+            &msaaColor.surface, &msaaAttribs.surface, &msaaDepth.surface, &resolved };
     }
 };
 
@@ -447,6 +488,8 @@ private:
     void freeTextures();
 public:
     void dropTextures();
+    void releaseForeground();
+    void acquireForeground();
     const GX2Texture &colorLayout(int scale) const { return views[scale - 2].colorTexture; }
     Gpu3DMemory memory();
 };
@@ -457,8 +500,11 @@ Gpu3DMemory Gpu3DWiiU::memory() {
     Gpu3DMemory info;
     const RenderTargets &view = views[2];
     for (const GX2Surface *surface : { &view.colorBuffer.surface, &view.attribBuffer.surface, &view.attribCompact.surface,
-            &view.packedBuffer.surface, &view.nativeBuffer.surface, &view.depthBuffer.surface })
+            &view.packedBuffer.surface, &view.nativeBuffer.surface, &view.depthBuffer.surface }) {
+        if (surface == &view.attribCompact.surface && !view.ownsCompact) continue;
         info.targets += surface->imageSize;
+        if (isMem1Image(surface->image)) info.targetsMem1 += surface->imageSize;
+    }
     if (msaaState == 1) {
         for (const GX2Surface *surface : { &view.msaaColor.surface, &view.msaaAttribs.surface, &view.msaaDepth.surface,
                 &view.resolved })
@@ -689,7 +735,7 @@ bool RenderTargets::init(int scale, const RenderTargets *storage) {
     colorBuffer.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&colorBuffer.surface);
     GX2InitColorBufferRegs(&colorBuffer);
-    if (!bindTargetImage(colorBuffer.surface, storage ? &storage->colorBuffer.surface : nullptr)) return false;
+    if (!bindTargetImage(colorBuffer.surface, storage ? &storage->colorBuffer.surface : nullptr, true)) return false;
 
     // Create a float buffer for the attributes, written as a second render target
     // Each pixel has the ID and flags, and the depth the DS would compare, which the shaders get by dividing the last 2
@@ -704,7 +750,7 @@ bool RenderTargets::init(int scale, const RenderTargets *storage) {
     attribBuffer.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&attribBuffer.surface);
     GX2InitColorBufferRegs(&attribBuffer);
-    if (!bindTargetImage(attribBuffer.surface, storage ? &storage->attribBuffer.surface : nullptr)) return false;
+    if (!bindTargetImage(attribBuffer.surface, storage ? &storage->attribBuffer.surface : nullptr, true)) return false;
     memset(&attribTexture, 0, sizeof(attribTexture));
     attribTexture.surface = attribBuffer.surface;
     attribTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
@@ -724,7 +770,13 @@ bool RenderTargets::init(int scale, const RenderTargets *storage) {
     attribCompact.viewNumSlices = 1;
     GX2CalcSurfaceSizeAndAlignment(&attribCompact.surface);
     GX2InitColorBufferRegs(&attribCompact);
-    if (!bindTargetImage(attribCompact.surface, storage ? &storage->attribCompact.surface : nullptr)) return false;
+    if (storage) {
+        if (!bindTargetImage(attribCompact.surface, &storage->attribCompact.surface)) return false;
+    }
+    else if (!bindTargetImage(attribCompact.surface, &attribBuffer.surface)) {
+        if (!bindTargetImage(attribCompact.surface, nullptr)) return false;
+        ownsCompact = true;
+    }
     memset(&attribCompactTexture, 0, sizeof(attribCompactTexture));
     attribCompactTexture.surface = attribCompact.surface;
     attribCompactTexture.surface.use = GX2_SURFACE_USE_TEXTURE;
@@ -810,7 +862,7 @@ bool RenderTargets::init(int scale, const RenderTargets *storage) {
     depthBuffer.depthClear = 1.0f;
     GX2CalcSurfaceSizeAndAlignment(&depthBuffer.surface);
     GX2InitDepthBufferRegs(&depthBuffer);
-    if (!bindTargetImage(depthBuffer.surface, storage ? &storage->depthBuffer.surface : nullptr)) return false;
+    if (!bindTargetImage(depthBuffer.surface, storage ? &storage->depthBuffer.surface : nullptr, true)) return false;
 
     return true;
 }
@@ -1018,6 +1070,40 @@ void Gpu3DWiiU::dropTextures() {
     poolSized = false;
     lastTextureKey = 0;
     lastTexture = nullptr;
+}
+
+void Gpu3DWiiU::releaseForeground() {
+    // The system takes MEM1 back while the foreground is away, so let the GPU finish everything drawing into targets
+    // there; the core is stopped, so no new frame comes
+    while (busy.load()) std::this_thread::yield();
+    std::lock_guard<std::mutex> guard(gx2Mutex);
+    GX2DrawDone();
+}
+
+void Gpu3DWiiU::acquireForeground() {
+    // WHB set its MEM1 heap up again the same way, so reserving the same blocks in the same order should give the same
+    // places; if one lands elsewhere, or doesn't fit, point the targets there or at new memory in MEM2. What the targets
+    // held is gone, but each frame draws them again from the start
+    for (auto it = mem1Blocks.begin(); it != mem1Blocks.end();) {
+        void *old = it->image;
+        void *image = allocMem1(it->size, it->alignment);
+        bool inMem1 = image != nullptr;
+        if (!image) {
+            image = memalign(it->alignment, it->size);
+            if (!image) OSFatal("Maelle: no memory left for the GPU 3D renderer's targets.");
+            DCFlushRange(image, it->size);
+        }
+        if (image != old) {
+            for (RenderTargets &view : views)
+                for (GX2Surface *surface : view.surfaces())
+                    if (surface->image == old) surface->image = image;
+        }
+        if (inMem1) {
+            it->image = image;
+            ++it;
+        }
+        else it = mem1Blocks.erase(it);
+    }
 }
 
 GX2Texture *Gpu3DWiiU::getTexture(Gpu3DRenderer *renderer, _Polygon *polygon, bool checkOpacity) {
@@ -3522,7 +3608,22 @@ void dropGpu3DTextures() {
     if (gpu3DWiiU) gpu3DWiiU->dropTextures();
 }
 
-bool bindTargetImage(GX2Surface &surface, const GX2Surface *storage) {
+void releaseGpu3DForeground() {
+    if (gpu3DWiiU) gpu3DWiiU->releaseForeground();
+}
+
+void acquireGpu3DForeground() {
+    if (gpu3DWiiU) gpu3DWiiU->acquireForeground();
+}
+
+bool bindTargetImage(GX2Surface &surface, const GX2Surface *storage, bool mem1) {
+    if (!storage && mem1) {
+        if (void *image = allocMem1(surface.imageSize, surface.alignment)) {
+            mem1Blocks.push_back({ image, surface.imageSize, surface.alignment });
+            surface.image = image;
+            return true;
+        }
+    }
     if (storage) {
         if (surface.imageSize > storage->imageSize || (uintptr_t(storage->image) & (surface.alignment - 1)))
             return false;

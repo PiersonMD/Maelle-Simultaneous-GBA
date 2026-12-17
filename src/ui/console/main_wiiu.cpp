@@ -274,6 +274,7 @@ void releaseForeground() {
     ConsoleUI::stopCore();
     ConsoleUI::closeMic();
     closeCamera();
+    releaseGpu3DForeground();
 
     // Let the main thread release the foreground, and wait until it's back
     std::unique_lock<std::mutex> lock(procMutex);
@@ -281,6 +282,7 @@ void releaseForeground() {
     procCond.notify_all();
     procCond.wait(lock, [] { return !releaseRequested; });
     uiParked = false;
+    acquireGpu3DForeground();
     drcBufferMode = drcStartMode;
     forgetFrames();
     lock.unlock();
