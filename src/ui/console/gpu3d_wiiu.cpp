@@ -134,8 +134,9 @@ struct ColorLevels {
 };
 constexpr ColorLevels COLOR_LEVELS;
 
-// Which alpha values a texture's texels have; unknown textures keep both passes.
-constexpr uint8_t HAS_OPAQUE = 1, HAS_PARTIAL = 2;
+// Unknown textures keep both passes and the alpha test. Opaque texels can
+// coexist with transparent ones, so skipping the test needs a separate flag.
+constexpr uint8_t HAS_OPAQUE = 1, HAS_PARTIAL = 2, ALL_OPAQUE = 4;
 constexpr uint8_t UNKNOWN_ALPHA = HAS_OPAQUE | HAS_PARTIAL;
 
 // A run of triangles drawn with the same state
@@ -425,8 +426,8 @@ private:
     static int threadEntry(int argc, void *argv);
     void run();
     void renderFrame(Gpu3DRenderer *renderer);
-    GX2Texture *getTexture(Gpu3DRenderer *renderer, _Polygon *polygon);
-    GX2Texture *lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon, uint64_t key);
+    GX2Texture *getTexture(Gpu3DRenderer *renderer, _Polygon *polygon, bool checkOpacity);
+    GX2Texture *lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon, uint64_t key, bool checkOpacity);
     GX2Texture *newTexture(_Polygon *polygon);
     void releaseTexture(GX2Texture *texture);
     void freeTextures();
@@ -973,7 +974,7 @@ void Gpu3DWiiU::dropTextures() {
     lastTexture = nullptr;
 }
 
-GX2Texture *Gpu3DWiiU::getTexture(Gpu3DRenderer *renderer, _Polygon *polygon) {
+GX2Texture *Gpu3DWiiU::getTexture(Gpu3DRenderer *renderer, _Polygon *polygon, bool checkOpacity) {
     // Look up the texture by everything that affects how it decodes; sizes are powers of 2 from 8 to 1024
     uint64_t key = polygon->textureAddr | (uint64_t(polygon->paletteAddr) << 19) |
         (uint64_t(__builtin_ctz(polygon->sizeS) - 3) << 36) | (uint64_t(__builtin_ctz(polygon->sizeT) - 3) << 39) |
@@ -981,13 +982,13 @@ GX2Texture *Gpu3DWiiU::getTexture(Gpu3DRenderer *renderer, _Polygon *polygon) {
 
     // Polygons in a row often share a texture, so the lookup is only needed when it changes
     if (key != lastTextureKey) {
-        lastTexture = lookUpTexture(renderer, polygon, key);
+        lastTexture = lookUpTexture(renderer, polygon, key, checkOpacity);
         lastTextureKey = key;
     }
     return lastTexture;
 }
 
-GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon, uint64_t key) {
+GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon, uint64_t key, bool checkOpacity) {
     CachedTexture &cached = textures[key];
     lastAlphaKinds = cached.alphaKinds;
     if (cached.texture && cached.frame == frameCount) return cached.texture;
@@ -1075,6 +1076,20 @@ GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon,
             }
         }
         lastAlphaKinds = cached.alphaKinds = kinds;
+    }
+    else if (checkOpacity) {
+        // Texture and palette slots can be unmapped. Verify opacity on the decoded
+        // texels and cache it with the image, ignoring padding at the end of rows.
+        uint32_t mask = ~0u;
+        for (int y = 0; y < polygon->sizeT && (mask & 0xFF) == 0xFF; ++y) {
+            const uint32_t *row = (const uint32_t*)texture->surface.image + y * texture->surface.pitch;
+            for (int x = 0; x < polygon->sizeS; x += 8) {
+                uint32_t a = row[x] & row[x + 1] & row[x + 2] & row[x + 3];
+                uint32_t b = row[x + 4] & row[x + 5] & row[x + 6] & row[x + 7];
+                mask &= a & b;
+            }
+        }
+        if ((mask & 0xFF) == 0xFF) lastAlphaKinds = cached.alphaKinds = HAS_OPAQUE | ALL_OPAQUE;
     }
     HB_ADD_TICKS(HB_GPU_TEX_DECODE_US, hbDecode);
     HB_INC(HB_GPU_TEX_DECODES);
@@ -1365,10 +1380,14 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // clear also needs the stencil bit that tracks untouched pixels.
     bool fastSplit = tiled && !msaa && blending && !fog && (trackClear || !clearUnblended);
     bool depthOnly = fastSplit && trackClear && depthEligible;
+    // Full alpha passes every DS reference except 31.
+    bool opaquePass = tiled && alphaMin < 1.0f;
+    bool alphaDisabled = false;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
     GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
     auto setupPass = [&](int pass) {
         bound.valid = false;
+        alphaDisabled = false;
         GX2ColorBuffer &target = pass ? frameColor : view.msaaColor;
         GX2ColorBuffer &attribTarget = depthOnly ? view.crackDepth : pass ? attribTarget1 : view.msaaAttribs;
         GX2DepthBuffer &depthTarget = pass ? view.depthBuffer : view.msaaDepth;
@@ -1600,6 +1619,15 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // the polygon where the depth isn't past it and clear it elsewhere; the draw then only goes where it's set,
         // clearing it where it draws. The bits left over only matter to shadows, which then make their marks again
         bool equalMarks = draw.depthEqual && !draw.shadow;
+
+        // Only full-alpha polygons with no transparent texels can bypass the alpha
+        // test. Restore it before any split or translucent pass.
+        bool opaque = opaquePass && draw.solid && !draw.shadow && !equalMarks && draw.shader <= 1 &&
+            (!draw.texture || (draw.alphaKinds & ALL_OPAQUE));
+        if (opaque != alphaDisabled) {
+            GX2SetAlphaTest(!opaque, GX2_COMPARE_FUNC_GREATER, alphaMin);
+            alphaDisabled = opaque;
+        }
 
         // Most draws take the plain path below, and in scenes of many small textured polygons, like Bowser's Inside
         // Story's sprites drawn with 3D, a run of them often differs only in texture, so only the state that differs
@@ -1953,7 +1981,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GpuDraw draw = {};
             bool textured = texturing && polygon->textureFmt != 0;
             HB_TICK_TIMER(hbTexture);
-            draw.texture = textured ? getTexture(renderer, polygon) : nullptr;
+            draw.texture = textured ? getTexture(renderer, polygon, opaquePass && !translucent) : nullptr;
             HB_ADD_TICKS(HB_GPU_TEXTURE_US, hbTexture);
             HB_TICK_TIMER(hbSetup);
             draw.lines = wireframe;
