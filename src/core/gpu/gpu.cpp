@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstring>
 #include <malloc.h>
+#include <coreinit/cache.h>
 #include <mutex>
 
 #include "../core.h"
@@ -38,8 +39,14 @@ static std::mutex poolMutex;
 static uint32_t *pool[8];
 static int poolCount = 0;
 
-// High-res 3D frames take pool slots big enough for every scale, so switching scales keeps the pool
+// A high-res slot can pass straight from one GPU frame to the next. Drop old heap
+// contents once and flush CPU-produced frames before handing them to the queue.
 static constexpr size_t hiResPixels = 256 * 192 * 4 * 4;
+static uint32_t *allocateFramebuffer(size_t count) {
+    auto *buffer = (uint32_t*)memalign(0x1000, count * sizeof(uint32_t));
+    if (buffer && count == hiResPixels) DCInvalidateRange(buffer, count * sizeof(uint32_t));
+    return buffer;
+}
 
 // Allocate framebuffers for the frontend, aligned to cache blocks on Wii U so lines can be claimed without reading them
 static uint32_t *newFramebuffer(size_t count) {
@@ -53,7 +60,7 @@ static uint32_t *newFramebuffer(size_t count) {
             return buffer;
         }
     }
-    return (uint32_t*)memalign(0x1000, count * sizeof(uint32_t)); // Aligned enough for the GPU to write too
+    return allocateFramebuffer(count);
 }
 
 // High-res 3D frames that have more than one holder, with how many extra each has, since frames without new 3D reuse
@@ -316,6 +323,7 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D, int *screens
     // Get the next queued buffers
     Buffers &buffers = framebuffers.front();
     lastFrameId = buffers.id;
+    lastHiResOnGpu = buffers.hiResOnGpu;
 
     // When the caller takes high-res 3D frames to draw them itself, output native frames with 3D pixels marked
     int scale = std::max(2, core->gpu3DRenderer.getScale());
@@ -839,16 +847,23 @@ void Gpu::scanline355() {
                 HB_TIMER(hbHiRes);
                 EP_START(hiRes);
                 // Share the GPU's packed output, copying only for software or an incompatible surface.
-                if (!(buffers.hiRes3D = core->gpu3DRenderer.shareHardwareFrame())) {
+                buffers.hiRes3D = core->gpu3DRenderer.shareHardwareFrame();
+                buffers.hiResOnGpu = buffers.hiRes3D != nullptr;
+                if (!buffers.hiRes3D) {
                     int scale = core->gpu3DRenderer.getScale();
                     buffers.hiRes3D = newHiRes3D();
                     uint32_t *frame = core->gpu3DRenderer.getLine(0);
                     core->gpu3DRenderer.forgetHardwareRows(0, 192 * scale);
                     // Before anything is drawn there's only a blank line, so the frame is transparent
-                    if (buffers.hiRes3D && core->gpu3DRenderer.hasFrame())
-                        memcpy(buffers.hiRes3D, frame, 256 * 192 * scale * scale * sizeof(uint32_t));
-                    else if (buffers.hiRes3D)
-                        memset(buffers.hiRes3D, 0, 256 * 192 * scale * scale * sizeof(uint32_t));
+                    size_t bytes = 256 * 192 * scale * scale * sizeof(uint32_t);
+                    if (buffers.hiRes3D && core->gpu3DRenderer.hasFrame()) {
+                        memcpy(buffers.hiRes3D, frame, bytes);
+                        DCFlushRange(buffers.hiRes3D, bytes);
+                    }
+                    else if (buffers.hiRes3D) {
+                        memset(buffers.hiRes3D, 0, bytes);
+                        DCFlushRange(buffers.hiRes3D, bytes);
+                    }
                 }
                 // BG0HOFS scrolls the 3D layer, so the high-res frame is read moved by the scroll the 2D engine drew it
                 // with, as DS pixels; copying it moved here instead cost the console ~7.8 ms a frame

@@ -768,14 +768,14 @@ void ConsoleUI::composeGbaScreen(void *gba, bool packed) {
 
 void *ConsoleUI::createHiResTexture(uint32_t *data, bool flush) {
     // Wrap a high-res 3D frame from the core in a texture, using it in place; it has the 2D engine's packed 3D pixels,
-    // which the screen shader unpacks; flush is false for a frame that was already flushed
+    // which the screen shader unpacks. The pool already flushed CPU writes.
     if (!data) return blankHiRes;
     int scale = core->gpu3DRenderer.getScale();
-    void *texture = createPackedTexture(data, 256 * scale, 192 * scale, flush);
+    void *texture = createPackedTexture(data, 256 * scale, 192 * scale, flush, true);
     return texture ? texture : blankHiRes;
 }
 
-void *ConsoleUI::createPackedTexture(uint32_t *data, int width, int height, bool flush) {
+void *ConsoleUI::createPackedTexture(uint32_t *data, int width, int height, bool flush, bool cpuClean) {
     // Wrap a frame of the 2D engine's packed pixels from the core in a texture, using it in place, with the bytes of
     // each word in its channels from the top, or return null if its rows don't line up with a texture's; it's
     // destroyed like a high-res 3D texture
@@ -801,7 +801,8 @@ void *ConsoleUI::createPackedTexture(uint32_t *data, int width, int height, bool
     // was already
     if (!flush) return texture;
     if (!uiHoldsGx2) gx2Mutex.lock();
-    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, texture->surface.image, texture->surface.imageSize);
+    GX2Invalidate(cpuClean ? GX2_INVALIDATE_MODE_TEXTURE : GX2_INVALIDATE_MODE_CPU_TEXTURE,
+        texture->surface.image, texture->surface.imageSize);
     if (!uiHoldsGx2) gx2Mutex.unlock();
     return texture;
 }

@@ -2566,7 +2566,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     if (target && output.surface.pitch == unsigned(width) &&
             output.surface.imageSize == width * height * sizeof(uint32_t) &&
             !((uintptr_t)target & (output.surface.alignment - 1))) {
-        DCFlushRange(target, output.surface.imageSize);
+        // The pool hands out clean slots, even after a software frame.
         output.surface.image = outputTexture.surface.image = target;
     }
     bool native = false; // Whether the high-res frame was copied down to the DS's resolution
@@ -2882,7 +2882,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
         // Write out the packed frame, then let the UI submit while the GPU finishes this frame
         GPU_STAGE(6);
-        GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, output.surface.image, output.surface.imageSize);
+        // The native copy already made the output visible to texture sampling, including the UI.
+        if (!native)
+            GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                output.surface.image, output.surface.imageSize);
         GX2Flush();
         OSTime submitted = GX2GetLastSubmittedTimeStamp();
 
@@ -2913,16 +2916,21 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // which starts after the 2D engine is done with this one
     GPU_STAGE(5);
     HB_TIMER(hbConvert);
-    DCInvalidateRange(output.surface.image, output.surface.imageSize);
+    // The pooled target has no dirty CPU lines. Only the native copy is read by the CPU
+    // on the direct path, except in builds that inspect the full output.
+#if !defined(GPU_CRC) && !defined(GPU_DUMP) && !defined(FRAME_CAPTURE)
+    if (!native || output.surface.image != target)
+#endif
+        DCInvalidateRange(output.surface.image, output.surface.imageSize);
     bool direct = (output.surface.pitch == unsigned(256 * std::max(2, scale3D)));
     renderer->setHardwareBuffer(direct ? (uint32_t*)output.surface.image : nullptr);
     if (native)
         DCInvalidateRange(view.nativeBuffer.surface.image, view.nativeBuffer.surface.imageSize);
     renderer->setHardwareNative((direct && native) ? (uint32_t*)view.nativeBuffer.surface.image : nullptr);
-    for (int y = 0; y < height; y++) {
-        if (uint32_t *line = direct ? nullptr : renderer->hardwareLine(y))
-            memcpy(line, (uint32_t*)output.surface.image + y * output.surface.pitch, width * sizeof(uint32_t));
-        if (y + 1 < height) renderer->hardwareDone(y);
+    if (!direct) {
+        for (int y = 0; y < height; y++)
+            if (uint32_t *line = renderer->hardwareLine(y))
+                memcpy(line, (uint32_t*)output.surface.image + y * output.surface.pitch, width * sizeof(uint32_t));
     }
     HB_ADD_US(HB_GPU_CONVERT_US, hbConvert);
 
@@ -3056,8 +3064,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
     }
 #endif
-    // The last row releases the renderer's ownership fence, including any debug reads.
-    renderer->hardwareDone(height - 1);
+    // Publish all rows after the GPU and any debug reads have finished.
+    renderer->hardwareDone();
 }
 
 } // namespace

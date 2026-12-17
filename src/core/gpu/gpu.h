@@ -65,6 +65,7 @@ public:
         uint32_t **packed = nullptr, int *shift3D = nullptr, CaptureOut *captured = nullptr);
     uint32_t frameNumber = 0; // Frames finished, counting ones that weren't queued, to number frames
     uint32_t lastFrameId = 0; // The number of the frame getFrame last gave
+    bool lastHiResOnGpu = false; // The last high-res frame is ready for texture sampling without a CPU flush
     bool frontendGhosting = false; // Whether the caller averages frames itself for ghosting, so getFrame doesn't
     int frontendUpscale = -1; // Whether getFrame upscales frames, or -1 to do it with high-res 3D
     uint32_t *newHiRes3D();
@@ -120,6 +121,7 @@ private:
     struct Buffers {
         uint32_t *framebuffer = nullptr;
         uint32_t *hiRes3D = nullptr;
+        bool hiResOnGpu = false;
         int screens3D = 0; // The screens engine A's lines went to, so the high-res 3D goes over them: bit 0 for the top
         int shift3D = 0; // How many DS pixels across the high-res 3D frame is read, for a scrolled 3D layer
         CaptureOut captured; // The high-res 3D of a capture the other screen shows, on pixels with bit 27

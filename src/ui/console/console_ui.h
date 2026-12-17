@@ -180,7 +180,7 @@ public:
     static void drawFrames(void *tv, void *gamepad);
     static inline bool composeReady = false;
     static void *createHiResTexture(uint32_t *data, bool flush = true);
-    static void *createPackedTexture(uint32_t *data, int width, int height, bool flush = true);
+    static void *createPackedTexture(uint32_t *data, int width, int height, bool flush = true, bool cpuClean = false);
     static void destroyHiResTexture(void *texture);
     static void drawTexture(void *texture, float tx, float ty, float tw, float th, float x, float y,
         float w, float h, bool filter = true, int rotation = 0, uint32_t color = 0xFFFFFFFF);

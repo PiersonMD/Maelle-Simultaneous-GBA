@@ -64,7 +64,7 @@ bool Gpu3DRenderer::allocBuffers() {
 void Gpu3DRenderer::finishHardwareFrame() {
     if (!hardwareFrame) return;
     SpinWait spin;
-    while (ready[hardwareLines - 1].load() < 3) spin.pause();
+    while (!hardwareReady.load(std::memory_order_acquire)) spin.pause();
 }
 
 void Gpu3DRenderer::finishSoftwareFrame() {
@@ -190,7 +190,7 @@ uint32_t *Gpu3DRenderer::getLine(int line) {
 uint32_t *Gpu3DRenderer::getNativeLine(int line, int &step) {
     step = scale;
     if (scale > 1 && hardwareFrame) {
-        for (int i = 0; i < scale; i++) getLine1(line * scale + i, false);
+        getLine1(line * scale, false);
         uint32_t *data;
         if (uint32_t *native = hardwareNative) {
             DCInvalidateRange(&native[line * 256], 256 * sizeof(uint32_t));
@@ -251,7 +251,8 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
     EP_START_EMU(wait);
     HB_TIMER(hbWait);
     SpinWait spin;
-    while (ready[line].load() < 3) spin.pause();
+    if (hardwareFrame) finishHardwareFrame();
+    else while (ready[line].load() < 3) spin.pause();
     HB_ADD_US(HB_3D_WAIT_US, hbWait);
     EP_ADD_EMU(EP_3D_WAIT, wait);
     HB_SET(HB_EMU_WAIT, 0);
@@ -450,7 +451,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         }
         threads.clear();
 
-        // Render the frame on the host's GPU if enabled, which marks scanlines as done when they're ready
+        // Render the frame on the host's GPU if enabled, which signals when the frame is ready
         // The last hardware frame has to finish first, since the 2D engine might not have waited for all of it
         HB_TIMER(hbWait);
         finishHardwareFrame();
@@ -459,9 +460,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         hardwareFrame = hardwareNext;
         if (hardwareFrame) {
             activeThreads = 0;
-            hardwareLines = 192 * scale;
-            for (int i = 0; i < hardwareLines; i++)
-                ready[i].store(0);
+            hardwareReady.store(false);
 
             // The UI and display captures may still hold the previous target.
             if (scale > 1) hardwareTarget = core->gpu.newHiRes3D();

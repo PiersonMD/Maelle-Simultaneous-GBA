@@ -721,7 +721,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
             hiResScreens = screens3D;
             hiResShift = shift3D;
             captureData = captured;
-            hiResTexture = hiRes3D ? createHiResTexture(hiRes) : nullptr;
+            hiResTexture = hiRes3D ? createHiResTexture(hiRes, !core->gpu.lastHiResOnGpu) : nullptr;
             // A capture's frame is usually the last frame's 3D, flushed when it was shown, or this frame's, flushed just now
             // Its source is the last frame, which was flushed when it was shown too; engine A's half of it says which
             // pixels the capture had 3D on, or every pixel did when it has none
