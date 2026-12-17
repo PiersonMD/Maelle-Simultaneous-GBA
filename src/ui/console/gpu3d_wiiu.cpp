@@ -1392,6 +1392,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool opaquePass = fastDraws && alphaMin < 1.0f;
     bool marksDirty = false;
     bool alphaDisabled = false;
+    bool clearedMS = false;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
     GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
     auto setupPass = [&](int pass) {
@@ -1404,13 +1405,14 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         colorMask = (pass == 0 || !msaa) ? GX2_CHANNEL_MASK_RGBA : NO_CHANNELS;
         attribs = writeAttribs && pass == 1;
         GX2SetContextState(state);
-        if (colorMask && !bitmap)
+        if (colorMask && !bitmap && (pass || !clearedMS))
             GX2ClearColor(&target, clearR, clearG, clearB, clearA);
         // The depth-only fill compares depths only when the center and both vertical
         // neighbors are solid. All three have written depth, so the clear value is unused.
         if (attribs && !bitmap && !depthOnly)
             GX2ClearColor(&attribTarget, clearIdValue, clearDepthAttrib, 0, 0);
-        GX2ClearDepthStencilEx(&depthTarget, depthClear, clearStencil, GX2_CLEAR_FLAGS_BOTH);
+        if (pass || !clearedMS)
+            GX2ClearDepthStencilEx(&depthTarget, depthClear, clearStencil, GX2_CLEAR_FLAGS_BOTH);
         GX2SetContextState(state);
         GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
         GX2SetColorBuffer(&attribTarget, GX2_RENDER_TARGET_1);
@@ -2056,6 +2058,19 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         guard.unlock();
     };
 
+#if !defined(HEARTBEAT) || !defined(GPU_TIMELINE)
+    // Let GX2 clear the multisampled targets while the CPU builds the draw list.
+    // If the UI holds GX2, setupPass clears them as usual. The single-sample
+    // attribute pass always clears its own targets.
+    if (Settings::gpuOverlap && tiled && msaa && !bitmap && polygonCount > 0 && guard.try_lock()) {
+        GX2SetContextState(state);
+        GX2ClearColor(&view.msaaColor, clearR, clearG, clearB, clearA);
+        GX2ClearDepthStencilEx(&view.msaaDepth, depthClear, clearStencil, GX2_CLEAR_FLAGS_BOTH);
+        GX2Flush();
+        clearedMS = true;
+        guard.unlock();
+    }
+#endif
     HB_ADD_US(HB_GPU_PRELOOP_US, hbBuild);
     bool inMasks = false;
 #ifdef GPU_DUMP
