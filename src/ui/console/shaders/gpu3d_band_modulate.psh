@@ -41,47 +41,47 @@
 ; The attributes are then encoded by C2 and C3, which leave them as they are for full-precision attributes, or fit
 ; them in 16 bits each: the ID and flags times C2.x plus C2.y, and the depth times C2.z, or with C3.x set, its log
 ; times C2.w.
-00 ALU: ADDR(32) CNT(25)
+00 ALU: ADDR(32) CNT(24)
     0  x: MUL R7.x, R0.y, R3.x
        y: MUL R7.y, R0.y, R3.z
        z: MUL R7.z, R0.y, R4.y
+       w: MIN R5.w, R0.z, R0.w
     1  x: MULADD R7.x, R0.x, R3.y, R7.x
        y: MULADD R7.y, R0.x, R3.w, R7.y
        z: MULADD R7.z, R0.x, R4.x, R7.z
     2  t: RECIP_IEEE R7.w, R7.z
     3  x: MUL R0.x, R7.x, R7.w
        y: MUL R0.y, R7.y, R7.w
-    4  x: MIN R5.x, R0.z, R0.w
-       y: ADD R0.y, R0.y, (0x3B000000, 0.001953125f).x
-    5  x: MIN R5.x, R5.x, R2.y
+       z: MIN R5.z, R5.w, R2.y
+    4  x: ADD R0.x, R0.x, (0x3B000000, 0.001953125f).x
+       y: ADD R0.y, R0.y, (0x3B000000, 0.001953125f).y
+       z: ADD R5.z, R5.z, 0.5f
+    5  x: FLOOR R0.x, R0.x
        y: FLOOR R0.y, R0.y
-    6  x: ADD R5.x, R5.x, 0.5f
+       z: MAX R5.z, R5.z, 0.0f
+    6  x: ADD R0.x, R0.x, 0.5f
        y: ADD R0.y, R0.y, 0.5f
-    7  x: MAX R5.x, R5.x, 0.0f
+       z: MIN R5.z, R5.z, 1.0f
+    7  x: MUL R0.x, R0.x, C0.x
        y: MUL R0.y, R0.y, C0.y
-    8  x: MIN R5.x, R5.x, 1.0f
-    9  x: ADD R5.x, -R5.x, 1.0f
-   10  x: ADD R0.x, R0.x, (0x3B000000, 0.001953125f).x
-   11  x: FLOOR R0.x, R0.x
-   12  x: ADD R0.x, R0.x, 0.5f
-   13  x: MUL R0.x, R0.x, C0.x
+       z: ADD R5.z, -R5.z, 1.0f
 01 TEX: ADDR(80) CNT(1) VALID_PIX
-   14  SAMPLE R0, R0.xy00, t0, s0
-02 ALU: ADDR(57) CNT(15)
-   15  x: MUL R0.x, R0.x, R1.x
+    8  SAMPLE R0, R0.xy00, t0, s0
+02 ALU: ADDR(56) CNT(15)
+    9  x: MUL R0.x, R0.x, R1.x
        y: MUL R0.y, R0.y, R1.y
        z: MUL R0.z, R0.z, R1.z
        w: MUL R0.w, R0.w, R1.w
-   16  t: RECIP_IEEE R4.x, R2.z
-   17  x: ADD R2.x, R2.x, 0.5f
+   10  t: RECIP_IEEE R4.x, R2.z
+   11  x: ADD R2.x, R2.x, 0.5f
        y: MUL R2.y, R2.w, R4.x
-   18  x: FLOOR R2.x, R2.x
+   12  x: FLOOR R2.x, R2.x
        z: MUL R4.z, R2.y, C2.z
-   19  x: MULADD R2.x, R5.x, (0x3F7C0000, 0.984375f).x, R2.x
-   20  x: MULADD R2.x, R2.x, C2.x, C2.y
-   21  t: LOG_IEEE R4.y, R2.y
-   22  y: MUL R4.y, R4.y, C2.w
-   23  y: CNDE R2.y, C3.x, R4.z, R4.y
+   13  x: MULADD R2.x, R5.z, (0x3F7C0000, 0.984375f).x, R2.x
+   14  x: MULADD R2.x, R2.x, C2.x, C2.y
+   15  t: LOG_IEEE R4.y, R2.y
+   16  y: MUL R4.y, R4.y, C2.w
+   17  y: CNDE R2.y, C3.x, R4.z, R4.y
 03 EXP: PIX0, R0
 04 EXP_DONE: PIX1, R2
 END_OF_PROGRAM
