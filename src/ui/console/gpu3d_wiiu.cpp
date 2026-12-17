@@ -69,7 +69,7 @@ char gpu3dDraw[512];
 extern const uint8_t gpu3d_color_gsh[], gpu3d_modulate_gsh[], gpu3d_decal_gsh[], gpu3d_modtrans_gsh[], gpu3d_edge_gsh[],
     gpu3d_fog_gsh[], gpu3d_aa_gsh[], gpu3d_toon_gsh[], gpu3d_pack_gsh[], gpu3d_clear_gsh[], gpu3d_fill_gsh[], gpu3d_copy_gsh[],
     gpu3d_toontrans_gsh[], gpu3d_rows_gsh[], gpu3d_band_modulate_gsh[], gpu3d_band_modtrans_gsh[],
-    gpu3d_band_decal_gsh[], gpu3d_band_toon_gsh[], gpu3d_band_toontrans_gsh[];
+    gpu3d_band_decal_gsh[], gpu3d_band_toon_gsh[], gpu3d_band_toontrans_gsh[], gpu3d_mark_gsh[];
 
 std::mutex gx2Mutex;
 
@@ -325,6 +325,7 @@ private:
     // The textured shaders for polygons cut into bands, indexed like groups: modulate, decal, translucent modulate, and
     // toon or highlight shading and its translucent version at 7 and 12
     WHBGfxShaderGroup bandGroups[13];
+    WHBGfxShaderGroup markGroup; // Position only, for drawing crack edges into the stencil
     WHBGfxShaderGroup farGroup; // The vertex color shaders with positions from the far end of the equal test's margin
     WHBGfxShaderGroup rowGroup; // The vertex shader that makes quads from row records, used with the other pixel shaders
     GX2Sampler samplers[9];
@@ -437,6 +438,9 @@ bool Gpu3DWiiU::init() {
         // The assembler can only enable the red channel of a second output, so enable all of them here
         if (i < 4 || i == 7 || i == 9 || i == 10 || i == 12) groups[i].pixelShader->regs.cb_shader_mask = 0xFF;
     }
+    if (!WHBGfxLoadGFDShaderGroup(&markGroup, 0, gpu3d_mark_gsh)) return false;
+    WHBGfxInitShaderAttribute(&markGroup, "position", 0, offsetof(GpuVertex, pos), GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
+    if (!WHBGfxInitFetchShader(&markGroup)) return false;
     if (!WHBGfxLoadGFDShaderGroup(&farGroup, 0, gpu3d_color_gsh)) return false;
     WHBGfxInitShaderAttribute(&farGroup, "position", 0, offsetof(GpuVertex, far), GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
     WHBGfxInitShaderAttribute(&farGroup, "tex_coords", 0, offsetof(GpuVertex, tex), GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32);
@@ -2658,7 +2662,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             // Mark the pixels along solid polygons' edges in the stencil's top bit, after clearing what shadows left
             // Lines are wider than a pixel so they surely reach cracks, which the fill below still checks for
             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, edgeIndices, edgeCount * sizeof(uint16_t));
-            WHBGfxShaderGroup &mark = groups[0];
+            WHBGfxShaderGroup &mark = markGroup;
             GX2SetFetchShader(&mark.fetchShader);
             GX2SetVertexShader(mark.vertexShader);
             GX2SetPixelShader(mark.pixelShader);

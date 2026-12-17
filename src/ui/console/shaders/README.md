@@ -9,6 +9,8 @@ on x86-64 Linux, for example in devkitPro's Docker image:
 Rebuild the `.gsh` after changing its `.psh`, since the build embeds the `.gsh` as it is. The assembler checks each
 clause's `CNT`, the number of 64-bit slots including literals, and says what it expected.
 
+Use `gpu3d_mark.vsh` with `gpu3d_mark.psh` for the crack marker. Its fetch shader only supplies the position.
+
 ## Packing ALU instructions
 
 The GPU runs an ALU group of up to five instructions, x, y, z and w plus the transcendental slot t, in the time of one,
