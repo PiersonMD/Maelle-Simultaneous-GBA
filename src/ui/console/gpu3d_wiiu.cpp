@@ -1975,6 +1975,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 (rowCount - sentRows) * sizeof(RowRecord));
         sentRows = rowCount;
     };
+    // Process disjoint groups of rows after geometry and crack filling.
+    // The CPU can draw the first rows while the GPU finishes the rest.
+    const bool streamRows = Settings::gpuOverlap && tiled && dsAntiAlias && gpuEdges &&
+        !compact && !msaa && !bitmap && !fog && polygonCount > 0;
+
     auto sendBuilt = [&]() {
         // GX2 may have been used by others since the last draws were sent
         bound.valid = false;
@@ -2788,6 +2793,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // The pool hands out clean slots, even after a software frame.
         output.surface.image = outputTexture.surface.image = target;
     }
+    constexpr int bands = 3, rowsPerBand = 192 / bands;
+    OSTime bandStamp[bands - 1] = {};
     bool native = false; // Whether the high-res frame was copied down to the DS's resolution
     {
         // Draw the frame while holding GX2, setting this context's state up again after clearing
@@ -2921,200 +2928,226 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             HB_LAP(HB_GPU_PASS_FILL_US);
         }
 
-        if (gpuEdges) {
-            // Mark edges with a pass over the screen, once the attributes are written out where it can read them
-            // Marked pixels get the edge color blended in, and other pixels are dropped
-            GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                view.attribBuffer.surface.image, view.attribBuffer.surface.imageSize);
-            WHBGfxShaderGroup &group = groups[4];
-            GX2SetFetchShader(&group.fetchShader);
-            GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(group.pixelShader);
-            GX2SetPixelTexture(&attribFull, 0);
-            GX2SetPixelSampler(&samplers[0], 0);
-            GX2SetPixelTexture(&edgeTexture, 1);
-            GX2SetPixelSampler(&samplers[0], 1);
-
-            // A neighbor has to be further by a margin, since the GPU's depths for surfaces that touch can differ
-            // slightly where the DS's are equal; W values are relative, while Z values crowd near the far end, so
-            // those get a small fixed margin like the DS's depth test for equal values
-            float margin[] = { wBuffer ? (1.0f + 1.0f / 256) : 1.0f, wBuffer ? 0.0f : 0x200, 0, 0 };
-            GX2SetPixelUniformReg(0, 4, margin);
-            GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-            GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
-            GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            HB_LAP(HB_GPU_PASS_EDGE_US);
-        }
-
-        // The DS keeps the fog flag of a pixel only while translucent polygons drawn over it have fog too, but the
-        // attributes only have the solid polygon's flag; translucent polygons without fog are drawn again to mark their
-        // pixels in the stencil's top bit, which the fog pass skips. They're tested against the final depths, which
-        // differs from the DS only if a closer translucent polygon that writes depth was drawn over them later
-        bool noFogMarks = fog && std::any_of(draws.begin(), draws.end(), [](const GpuDraw &d) { return d.noFog; });
-        if (noFogMarks) {
-            WHBGfxShaderGroup &mark = groups[0];
-            GX2SetFetchShader(&mark.fetchShader);
-            GX2SetVertexShader(mark.vertexShader);
-            GX2SetPixelShader(mark.pixelShader);
-            GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
-                GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetStencilMask(0x80, 0x80, 0, 0x80, 0x80, 0);
-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-            GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-
-            // Pixels the polygons left out for their alpha are left out again by the alpha test, and ones that wrote
-            // their depth pass with it equal
-            GX2SetDepthStencilControl(TRUE, FALSE, wBuffer ? GX2_COMPARE_FUNC_GEQUAL : GX2_COMPARE_FUNC_LEQUAL, TRUE,
-                FALSE, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetStencilMask(0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
-            GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
-            for (GpuDraw &draw : draws) {
-                if (!draw.noFog) continue;
-                bindDraw(draw);
-                drawDraw(draw);
+        auto finishRows = [&](int first, int end) {
+            if (streamRows) {
+                // AA reads one row beyond its bottom edge. Mark that row now
+                // and skip it next time, so each edge color is blended once.
+                int top = first * scale3D + (first != 0);
+                int bottom = end * scale3D + (end != 192);
+                GX2SetColorBuffer(&frameColor, GX2_RENDER_TARGET_0);
+                GX2SetViewport(0, 0, width, height, 0, 1);
+                GX2SetScissor(0, top, width, bottom - top);
             }
-            HB_LAP(HB_GPU_PASS_FOG_US);
-        }
+            if (gpuEdges) {
+                // Mark edges with a pass over the screen, once the attributes are written out where it can read them
+                // Marked pixels get the edge color blended in, and other pixels are dropped
+                if (first == 0)
+                    GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                        view.attribBuffer.surface.image, view.attribBuffer.surface.imageSize);
+                WHBGfxShaderGroup &group = groups[4];
+                GX2SetFetchShader(&group.fetchShader);
+                GX2SetVertexShader(group.vertexShader);
+                GX2SetPixelShader(group.pixelShader);
+                GX2SetPixelTexture(&attribFull, 0);
+                GX2SetPixelSampler(&samplers[0], 0);
+                GX2SetPixelTexture(&edgeTexture, 1);
+                GX2SetPixelSampler(&samplers[0], 1);
 
-        if (fog) {
-            // Mix in the fog color by each pixel's density, given in every channel of the output, while the blend
-            // factor holds the fog color; it only changes the alpha if set to
-            if (!gpuEdges)
+                // A neighbor has to be further by a margin, since the GPU's depths for surfaces that touch can differ
+                // slightly where the DS's are equal; W values are relative, while Z values crowd near the far end, so
+                // those get a small fixed margin like the DS's depth test for equal values
+                float margin[] = { wBuffer ? (1.0f + 1.0f / 256) : 1.0f, wBuffer ? 0.0f : 0x200, 0, 0 };
+                GX2SetPixelUniformReg(0, 4, margin);
+                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
+                GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS);
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+                HB_LAP(HB_GPU_PASS_EDGE_US);
+            }
+
+            // The DS keeps the fog flag of a pixel only while translucent polygons drawn over it have fog too, but the
+            // attributes only have the solid polygon's flag; translucent polygons without fog are drawn again to mark their
+            // pixels in the stencil's top bit, which the fog pass skips. They're tested against the final depths, which
+            // differs from the DS only if a closer translucent polygon that writes depth was drawn over them later
+            bool noFogMarks = fog && std::any_of(draws.begin(), draws.end(), [](const GpuDraw &d) { return d.noFog; });
+            if (noFogMarks) {
+                WHBGfxShaderGroup &mark = groups[0];
+                GX2SetFetchShader(&mark.fetchShader);
+                GX2SetVertexShader(mark.vertexShader);
+                GX2SetPixelShader(mark.pixelShader);
+                GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
+                    GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetStencilMask(0x80, 0x80, 0, 0x80, 0x80, 0);
+                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS);
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+
+                // Pixels the polygons left out for their alpha are left out again by the alpha test, and ones that wrote
+                // their depth pass with it equal
+                GX2SetDepthStencilControl(TRUE, FALSE, wBuffer ? GX2_COMPARE_FUNC_GEQUAL : GX2_COMPARE_FUNC_LEQUAL, TRUE,
+                    FALSE, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetStencilMask(0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+                GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
+                for (GpuDraw &draw : draws) {
+                    if (!draw.noFog) continue;
+                    bindDraw(draw);
+                    drawDraw(draw);
+                }
+                HB_LAP(HB_GPU_PASS_FOG_US);
+            }
+
+            if (fog) {
+                // Mix in the fog color by each pixel's density, given in every channel of the output, while the blend
+                // factor holds the fog color; it only changes the alpha if set to
+                if (!gpuEdges)
+                    GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                        attribTarget1.surface.image, attribTarget1.surface.imageSize);
+                WHBGfxShaderGroup &group = groups[5];
+                GX2SetFetchShader(&group.fetchShader);
+                GX2SetVertexShader(group.vertexShader);
+                GX2SetPixelShader(group.pixelShader);
+                GX2SetPixelTexture(&attribRead, 0);
+                GX2SetPixelSampler(&samplers[0], 0);
+                GX2SetPixelTexture(&fogTexture, 1);
+                GX2SetPixelSampler(&samplers[0], 1);
+                // Undo the attributes' encoding: the scale of the ID and flags to give a quarter of them, and how to get the
+                // depth over 0x200
+                float decode[] = { compact ? (wBuffer ? 0.0f : 0x1000000 / 0x200) : 1.0f / 0x200, (compact && wBuffer) ? 1.0f : 0.0f,
+                    32.0f, compact ? 64.0f : 0.25f };
+                GX2SetPixelUniformReg(0, 4, decode);
+                uint32_t fogColor = renderer->getFogColor();
+                GX2SetBlendConstantColor(((fogColor >> 0) & 0x1F) / 31.0f, ((fogColor >> 5) & 0x1F) / 31.0f,
+                    ((fogColor >> 10) & 0x1F) / 31.0f, ((fogColor >> 16) & 0x1F) / 31.0f);
+                GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_BLEND_FACTOR, GX2_BLEND_MODE_INV_SRC_COLOR,
+                    GX2_BLEND_COMBINE_MODE_ADD, TRUE, GX2_BLEND_MODE_BLEND_FACTOR, GX2_BLEND_MODE_INV_SRC_ALPHA,
+                    GX2_BLEND_COMBINE_MODE_ADD);
+                // Pixels marked as having lost their fog are skipped
+                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, noFogMarks, FALSE, GX2_COMPARE_FUNC_EQUAL,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetStencilMask(0x80, 0, 0, 0x80, 0, 0);
+                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
+                GX2SetTargetChannelMasks((disp3DCnt & BIT(6)) ? GX2_CHANNEL_MASK_A : GX2_CHANNEL_MASK_RGBA, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+                HB_LAP(HB_GPU_PASS_FOG_US);
+            }
+
+            if (dsAntiAlias && !msaa) {
+                // Blend partly covered pixels after edge marking and fog. Write to a separate
+                // surface so every neighbor lookup still sees the original colors.
                 GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                    attribTarget1.surface.image, attribTarget1.surface.imageSize);
-            WHBGfxShaderGroup &group = groups[5];
-            GX2SetFetchShader(&group.fetchShader);
-            GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(group.pixelShader);
-            GX2SetPixelTexture(&attribRead, 0);
-            GX2SetPixelSampler(&samplers[0], 0);
-            GX2SetPixelTexture(&fogTexture, 1);
-            GX2SetPixelSampler(&samplers[0], 1);
-            // Undo the attributes' encoding: the scale of the ID and flags to give a quarter of them, and how to get the
-            // depth over 0x200
-            float decode[] = { compact ? (wBuffer ? 0.0f : 0x1000000 / 0x200) : 1.0f / 0x200, (compact && wBuffer) ? 1.0f : 0.0f,
-                32.0f, compact ? 64.0f : 0.25f };
-            GX2SetPixelUniformReg(0, 4, decode);
-            uint32_t fogColor = renderer->getFogColor();
-            GX2SetBlendConstantColor(((fogColor >> 0) & 0x1F) / 31.0f, ((fogColor >> 5) & 0x1F) / 31.0f,
-                ((fogColor >> 10) & 0x1F) / 31.0f, ((fogColor >> 16) & 0x1F) / 31.0f);
-            GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_BLEND_FACTOR, GX2_BLEND_MODE_INV_SRC_COLOR,
-                GX2_BLEND_COMBINE_MODE_ADD, TRUE, GX2_BLEND_MODE_BLEND_FACTOR, GX2_BLEND_MODE_INV_SRC_ALPHA,
-                GX2_BLEND_COMBINE_MODE_ADD);
-            // Pixels marked as having lost their fog are skipped
-            GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, noFogMarks, FALSE, GX2_COMPARE_FUNC_EQUAL,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetStencilMask(0x80, 0, 0, 0x80, 0, 0);
-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-            GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
-            GX2SetTargetChannelMasks((disp3DCnt & BIT(6)) ? GX2_CHANNEL_MASK_A : GX2_CHANNEL_MASK_RGBA, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            HB_LAP(HB_GPU_PASS_FOG_US);
-        }
+                    frameColor.surface.image, frameColor.surface.imageSize);
+                if (!gpuEdges && !fog)
+                    GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                        attribTarget1.surface.image, attribTarget1.surface.imageSize);
+                packed = !tiled;
+                if (tiled) {
+                    output = view.colorBuffer;
+                    output.surface.image = target;
+                }
+                GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
+                if (streamRows) GX2SetScissor(0, first * scale3D, width, (end - first) * scale3D);
+                WHBGfxShaderGroup &group = groups[6];
+                GX2SetFetchShader(&group.fetchShader);
+                GX2SetVertexShader(group.vertexShader);
+                GX2SetPixelShader(tiled ? tiledAA.pixelShader : group.pixelShader);
+                GX2SetPixelTexture(&attribRead, 0);
+                GX2SetPixelSampler(&samplers[0], 0);
+                GX2SetPixelTexture(&colorRead, 1);
+                GX2SetPixelSampler(&samplers[0], 1);
+                // Encoded depths compare the same way with the margin encoded too, which adds to the log of W
+                float margin[] = { wBuffer ? (1.0f + 1.0f / 256) : 1.0f, wBuffer ? 0.0f : 0x200, 0, 0, compact ? 256.0f : 1.0f, 0, 0, 0 };
+                if (compact) {
+                    margin[0] = 1.0f;
+                    margin[1] = wBuffer ? (log2f(1.0f + 1.0f / 256) / 32) : (float(0x200) / 0x1000000);
+                }
+                GX2SetPixelUniformReg(0, 8, margin);
+                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
+                GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS);
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+                if (tiled) colorRead.surface.image = target;
+                HB_LAP(HB_GPU_PASS_AA_US);
+            }
 
-        if (dsAntiAlias && !msaa) {
-            // Blend partly covered pixels after edge marking and fog. Write to a separate
-            // surface so every neighbor lookup still sees the original colors.
-            GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                frameColor.surface.image, frameColor.surface.imageSize);
-            if (!gpuEdges && !fog)
+            // Pack the finished colors as the 2D engine's 3D pixels, so the CPU only has to copy them
+            if (!packed && !tiled) {
                 GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                    attribTarget1.surface.image, attribTarget1.surface.imageSize);
-            packed = !tiled;
-            if (tiled) {
-                output = view.colorBuffer;
-                output.surface.image = target;
+                    frameColor.surface.image, frameColor.surface.imageSize);
+                GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
+                WHBGfxShaderGroup &group = groups[8];
+                GX2SetFetchShader(&group.fetchShader);
+                GX2SetVertexShader(group.vertexShader);
+                GX2SetPixelShader(group.pixelShader);
+                GX2SetPixelTexture(&colorRead, 0);
+                GX2SetPixelSampler(&samplers[0], 0);
+                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
+                GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS);
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
             }
-            GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
-            WHBGfxShaderGroup &group = groups[6];
-            GX2SetFetchShader(&group.fetchShader);
-            GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(tiled ? tiledAA.pixelShader : group.pixelShader);
-            GX2SetPixelTexture(&attribRead, 0);
-            GX2SetPixelSampler(&samplers[0], 0);
-            GX2SetPixelTexture(&colorRead, 1);
-            GX2SetPixelSampler(&samplers[0], 1);
-            // Encoded depths compare the same way with the margin encoded too, which adds to the log of W
-            float margin[] = { wBuffer ? (1.0f + 1.0f / 256) : 1.0f, wBuffer ? 0.0f : 0x200, 0, 0, compact ? 256.0f : 1.0f, 0, 0, 0 };
-            if (compact) {
-                margin[0] = 1.0f;
-                margin[1] = wBuffer ? (log2f(1.0f + 1.0f / 256) / 32) : (float(0x200) / 0x1000000);
+
+            // Copy high-res frames down to the DS's resolution for the CPU, taking the top-left sample
+            native = (height > 192 && frameNative.surface.pitch == 256);
+            if (native) {
+                GX2Texture &source = tiled ? colorRead : outputTexture;
+                GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                    source.surface.image, source.surface.imageSize);
+                GX2SetColorBuffer(&frameNative, GX2_RENDER_TARGET_0);
+                // Both paths take the top-left sample. Only the copy shader already
+                // subtracts 1/4 of a DS pixel. The pack shader takes unmodified UVs.
+                float offset = (tiled ? 0.5f : 0.25f) - 0.5f / scale3D;
+                GX2SetViewport(offset, offset, 256, 192, 0, 1);
+                GX2SetScissor(0, first, 256, end - first);
+                WHBGfxShaderGroup &group = groups[tiled ? 8 : 11];
+                GX2SetFetchShader(&group.fetchShader);
+                GX2SetVertexShader(group.vertexShader);
+                GX2SetPixelShader(group.pixelShader);
+                GX2SetPixelTexture(&source, 0);
+                GX2SetPixelSampler(&samplers[0], 0);
+                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
+                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+                GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
+                GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS);
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+                GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, frameNative.surface.image, frameNative.surface.imageSize);
             }
-            GX2SetPixelUniformReg(0, 8, margin);
-            GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-            GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
-            GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            if (tiled) colorRead.surface.image = target;
-            HB_LAP(HB_GPU_PASS_AA_US);
+        };
+        if (streamRows) {
+            for (int i = 0; i < bands; ++i) {
+                // Read the original colors for every band, including the
+                // previous row, never the AA output from the previous band.
+                colorRead.surface.image = frameColor.surface.image;
+                finishRows(i * rowsPerBand, (i + 1) * rowsPerBand);
+                if (i + 1 < bands) {
+                    GX2Flush();
+                    bandStamp[i] = GX2GetLastSubmittedTimeStamp();
+                }
+            }
         }
-
-        // Pack the finished colors as the 2D engine's 3D pixels, so the CPU only has to copy them
-        if (!packed && !tiled) {
-            GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                frameColor.surface.image, frameColor.surface.imageSize);
-            GX2SetColorBuffer(&output, GX2_RENDER_TARGET_0);
-            WHBGfxShaderGroup &group = groups[8];
-            GX2SetFetchShader(&group.fetchShader);
-            GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(group.pixelShader);
-            GX2SetPixelTexture(&colorRead, 0);
-            GX2SetPixelSampler(&samplers[0], 0);
-            GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-            GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
-            GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-        }
-
-        // Copy high-res frames down to the DS's resolution for the CPU, taking the top-left sample
-        native = (height > 192 && frameNative.surface.pitch == 256);
-        if (native) {
-            GX2Texture &source = tiled ? colorRead : outputTexture;
-            GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
-                source.surface.image, source.surface.imageSize);
-            GX2SetColorBuffer(&frameNative, GX2_RENDER_TARGET_0);
-            // Both paths take the top-left sample. Only the copy shader already
-            // subtracts 1/4 of a DS pixel. The pack shader takes unmodified UVs.
-            float offset = (tiled ? 0.5f : 0.25f) - 0.5f / scale3D;
-            GX2SetViewport(offset, offset, 256, 192, 0, 1);
-            GX2SetScissor(0, 0, 256, 192);
-            WHBGfxShaderGroup &group = groups[tiled ? 8 : 11];
-            GX2SetFetchShader(&group.fetchShader);
-            GX2SetVertexShader(group.vertexShader);
-            GX2SetPixelShader(group.pixelShader);
-            GX2SetPixelTexture(&source, 0);
-            GX2SetPixelSampler(&samplers[0], 0);
-            GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
-            GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
-            GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
-            GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, frameNative.surface.image, frameNative.surface.imageSize);
-        }
+        else finishRows(0, 192);
 
         // Write out the packed frame, then let the UI submit while the GPU finishes this frame
         GPU_STAGE(6);
@@ -3131,6 +3164,16 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 #endif
         guard.unlock();
         GPU_STAGE(7);
+        if (streamRows) {
+            uint32_t *pixels = (uint32_t*)frameNative.surface.image;
+            renderer->setHardwareBuffer(nullptr);
+            renderer->setHardwareNative(pixels);
+            for (int i = 0; i < bands - 1; ++i) {
+                waitForGpu(bandStamp[i]);
+                DCInvalidateRange(pixels + i * rowsPerBand * 256, rowsPerBand * 256 * sizeof(uint32_t));
+                renderer->hardwareNativeRows((i + 1) * rowsPerBand);
+            }
+        }
         waitForGpu(submitted);
         HB_ADD_US(HB_GPU_DRAW_US, hbDraw);
 #ifdef FRAME_CAPTURE
@@ -3159,10 +3202,17 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 #endif
         DCInvalidateRange(output.surface.image, output.surface.imageSize);
     bool direct = (output.surface.pitch == unsigned(256 * std::max(2, scale3D)));
-    renderer->setHardwareBuffer(!tiled && direct ? (uint32_t*)output.surface.image : nullptr);
-    if (native)
-        DCInvalidateRange(frameNative.surface.image, frameNative.surface.imageSize);
-    renderer->setHardwareNative(((tiled || direct) && native) ? (uint32_t*)frameNative.surface.image : nullptr);
+    if (streamRows) {
+        // Earlier rows are already in use. Leave their cache lines alone.
+        uint32_t *pixels = (uint32_t*)frameNative.surface.image;
+        DCInvalidateRange(pixels + (192 - rowsPerBand) * 256, rowsPerBand * 256 * sizeof(uint32_t));
+    }
+    else {
+        renderer->setHardwareBuffer(!tiled && direct ? (uint32_t*)output.surface.image : nullptr);
+        if (native)
+            DCInvalidateRange(frameNative.surface.image, frameNative.surface.imageSize);
+        renderer->setHardwareNative(((tiled || direct) && native) ? (uint32_t*)frameNative.surface.image : nullptr);
+    }
     if (!tiled && !direct) {
         for (int y = 0; y < height; y++)
             if (uint32_t *line = renderer->hardwareLine(y))

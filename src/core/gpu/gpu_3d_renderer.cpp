@@ -64,7 +64,7 @@ bool Gpu3DRenderer::allocBuffers() {
 void Gpu3DRenderer::finishHardwareFrame() {
     if (!hardwareFrame) return;
     SpinWait spin;
-    while (!hardwareReady.load(std::memory_order_acquire)) spin.pause();
+    while (hardwareRows.load(std::memory_order_acquire) != 192) spin.pause();
 }
 
 void Gpu3DRenderer::finishSoftwareFrame() {
@@ -202,7 +202,7 @@ uint32_t *Gpu3DRenderer::getLine(int line) {
 uint32_t *Gpu3DRenderer::getNativeLine(int line, int &step) {
     step = scale;
     if (scale > 1 && hardwareFrame) {
-        getLine1(line * scale, false);
+        getLine1(line * scale, line);
         uint32_t *data;
         if (uint32_t *native = hardwareNative) {
             DCInvalidateRange(&native[line * 256], 256 * sizeof(uint32_t));
@@ -229,7 +229,7 @@ uint32_t *Gpu3DRenderer::getNativeLine(int line, int &step) {
     return getLine(line);
 }
 
-uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
+uint32_t *Gpu3DRenderer::getLine1(int line, int nativeLine) {
     // If a thread is falling behind, see if this thread can help out instead of waiting around
     // Threads go back for the final pass after drawing their next scanline, so check 2 scanlines ahead
     // There's nothing to help with when the hardware renderer is drawing the frame
@@ -263,12 +263,15 @@ uint32_t *Gpu3DRenderer::getLine1(int line, bool forget) {
     EP_START_EMU(wait);
     HB_TIMER(hbWait);
     SpinWait spin;
-    if (hardwareFrame) finishHardwareFrame();
+    if (hardwareFrame && nativeLine >= 0) {
+        while (hardwareRows.load(std::memory_order_acquire) <= nativeLine) spin.pause();
+    }
+    else if (hardwareFrame) finishHardwareFrame();
     else while (ready[line].load() < 3) spin.pause();
     HB_ADD_US(HB_3D_WAIT_US, hbWait);
     EP_ADD_EMU(EP_3D_WAIT, wait);
     HB_SET(HB_EMU_WAIT, 0);
-    if (forget) forgetHardwareRows(line, 1);
+    if (nativeLine < 0) forgetHardwareRows(line, 1);
 #ifdef FRAME_CAPTURE
     // Record the row as the 2D engine gets it, with the 3D frame it's from and when it was read
     if (scale == 1 && line < 192) {
@@ -472,7 +475,7 @@ void Gpu3DRenderer::drawScanline(int line) {
         hardwareFrame = hardwareNext;
         if (hardwareFrame) {
             activeThreads = 0;
-            hardwareReady.store(false);
+            hardwareRows.store(0);
 
             // The UI and display captures may still hold the previous target.
             if (scale > 1) hardwareTarget = core->gpu.newHiRes3D();

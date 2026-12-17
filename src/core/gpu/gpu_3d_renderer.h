@@ -104,7 +104,8 @@ public:
 #ifdef FRAME_CAPTURE
     uint32_t captureId = 0; // The current 3D frame's ID for frame capture
 #endif
-    void hardwareDone() { hardwareReady.store(true, std::memory_order_release); }
+    void hardwareNativeRows(uint8_t rows) { hardwareRows.store(rows, std::memory_order_release); }
+    void hardwareDone() { hardwareRows.store(192, std::memory_order_release); }
 #ifdef GPU_DUMP
     void softwareFrame(uint32_t *out);
     std::string dumpLayerPath; // Where to save the next finished 3D layer
@@ -130,7 +131,9 @@ private:
     int stride;
     void finishRendering();
     bool hardwareFrame = false; // Whether the current frame is being rendered by the hardware renderer
-    std::atomic<bool> hardwareReady{true}; // GX2 publishes all scanlines together
+    // Only the 2D engine can read a prefix of the native image.
+    // 192 also signals that the entire high-resolution target is ready.
+    std::atomic<uint8_t> hardwareRows{192};
     uint32_t *hardwareBuffer = nullptr; // Where a hardware renderer leaves its frames instead, with rows stride pixels apart
     uint32_t *hardwareNative = nullptr; // Where it also leaves high-res frames at the DS's resolution, with lines 256 apart
     void releaseTarget();
@@ -177,7 +180,7 @@ private:
 
     static uint32_t rgba5ToRgba6(uint32_t color);
 
-    uint32_t *getLine1(int line, bool forget = true);
+    uint32_t *getLine1(int line, int nativeLine = -1);
 
     void drawThreaded(int thread);
     void drawScanline1(int line);
