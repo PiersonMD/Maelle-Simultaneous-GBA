@@ -132,6 +132,24 @@ bool ConsoleUI::changed;
 bool ConsoleUI::blankScreens;
 // The emulator thread hands the UI a frame boundary for a pending resolution change.
 static std::atomic<bool> resizeReady{false};
+// Keep frame notifications separate from the save thread, which holds the UI mutex during writes.
+static std::mutex frameMutex;
+static std::condition_variable frameCond;
+static bool holdFrames;
+
+static void signalFrame() {
+    // Serialize with the check before sleeping. The GPU already published the frame at V-blank.
+    std::lock_guard<std::mutex> guard(frameMutex);
+    frameCond.notify_one();
+}
+
+static void waitForFrame(Gpu &gpu) {
+    std::unique_lock<std::mutex> lock(frameMutex);
+    frameCond.wait_for(lock, std::chrono::milliseconds(100), [&] {
+        return gpu.frameReady() || resizeReady.load();
+    });
+}
+
 ScreenLayout *ConsoleUI::gamepadLayout;
 
 std::thread *ConsoleUI::coreThread;
@@ -602,6 +620,10 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
 #else
         uint32_t **takePacked = (compose || composeGba) ? &packed : nullptr;
 #endif
+        // A duplicate swap can occupy the refresh needed by the next frame. Leave the last image
+        // on screen while the queue is empty, before taking GX2. Bound the wait to keep input live.
+        if (holdFrames && hiRes3D && Settings::fpsLimiter && !blankScreens && !core->gpu.frameReady())
+            waitForFrame(core->gpu);
         bool newFrame = core->gpu.getFrame(out, gbaMode, hiRes3D ? &hiRes : nullptr, &screens3D, takePacked, &shift3D,
             &captured);
 
@@ -4183,6 +4205,8 @@ void ConsoleUI::startCore() {
     // Lay the screens out and draw their frames before the game runs, since the frames are drawn on the CPU and take a
     // while; otherwise the game would already be playing sound while the menu is still shown
     updateLayout(gamepadLayout);
+    holdFrames = !core->gbaMode && Settings::hardware3D && Gpu3DRenderer::hardware &&
+        Settings::gpuAntiAlias == 1 && Settings::scale3D() > 1 && !Settings::frameskip;
     running = true;
 
     // Generated code only runs on core 1, and running threads can't be moved between cores, so create
@@ -4281,9 +4305,11 @@ void ConsoleUI::runCore() {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (!running) break;
                 resizeReady.store(true);
+                if (holdFrames) signalFrame();
                 cond.wait(lock, [] { return !resizeReady.load(); });
                 resize = false;
             }
+            if (holdFrames) signalFrame();
 #ifdef STATE_DEBUG
             debugFrameEnd(core);
 #endif

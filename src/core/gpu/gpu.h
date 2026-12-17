@@ -62,6 +62,7 @@ public:
     void saveState(FILE *file);
     void loadState(FILE *file, uint32_t version);
 
+    bool frameReady() const { return ready.load(); }
     bool getFrame(uint32_t *out, bool gbaCrop, uint32_t **hiRes3D = nullptr, int *screens3D = nullptr,
         uint32_t **packed = nullptr, int *shift3D = nullptr, CaptureOut *captured = nullptr);
     uint32_t frameNumber = 0; // Frames finished, counting ones that weren't queued, to number frames
