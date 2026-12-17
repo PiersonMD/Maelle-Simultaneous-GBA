@@ -1,0 +1,186 @@
+--- a/src/ui/console/gpu3d_wiiu.cpp
++++ b/src/ui/console/gpu3d_wiiu.cpp
+@@ -1400,6 +1400,9 @@
+     bool alphaDisabled = false;
+     bool clearedMS = false;
+     bool solidMSAttribs = false;
++    bool skipColorStencil = false, skipFlatAlpha = false, checkShadowIds = false;
++    uint64_t writtenIds = 0;
++    uint32_t exercised = 0;
+     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
+     GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
+     auto setupPass = [&](int pass) {
+@@ -1665,6 +1668,21 @@
+         // test. Restore it before any split or translucent pass.
+         bool opaque = opaquePass && draw.solid && !draw.shadow && !equalMarks && draw.shader <= 1 &&
+             (!draw.texture || (draw.alphaKinds & ALL_OPAQUE));
++        // Flat, non-wireframe colors have positive polygon alpha. No texture can
++        // discard a pixel, and the zero cutoff passes every such fragment.
++        if (skipFlatAlpha && !draw.solid && draw.translucent && draw.shader == 0 &&
++                !draw.texture && !draw.lines && !draw.split && !draw.shadow && !equalMarks) {
++            opaque = true;
++            exercised |= 1;
++        }
++        // Overestimate the set of possible stencil IDs. Even a failed draw is
++        // included, so absence proves the shadow cannot hit its own ID.
++        bool rejectOwnId = true;
++        if (checkShadowIds && draw.shadow != 1) {
++            uint64_t bit = 1ULL << (draw.stencil & 63);
++            rejectOwnId = (writtenIds & bit) != 0;
++            writtenIds |= bit;
++        }
+         if (opaque != alphaDisabled) {
+             GX2SetAlphaTest(!opaque, GX2_COMPARE_FUNC_GREATER, alphaMin);
+             alphaDisabled = opaque;
+@@ -1722,7 +1740,7 @@
+                 bound.translucent = draw.translucent;
+             }
+             if (all || bound.depthWrite != draw.depthWrite || bound.func != func || bound.stencilFunc != stencilFunc) {
+-                GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, !solidMSAttribs, FALSE, stencilFunc,
++                GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, !solidMSAttribs && !skipColorStencil, FALSE, stencilFunc,
+                     GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
+                     GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
+                     GX2_STENCIL_FUNCTION_KEEP);
+@@ -1730,7 +1748,7 @@
+                 bound.func = func;
+                 bound.stencilFunc = stencilFunc;
+             }
+-            if (!solidMSAttribs && (all || bound.stencil != draw.stencil)) {
++            if (!solidMSAttribs && !skipColorStencil && (all || bound.stencil != draw.stencil)) {
+                 uint8_t write = trackClear ? 0xFF : 0x7F;
+                 GX2SetStencilMask(0x7F, write, draw.stencil, 0x7F, write, draw.stencil);
+                 bound.stencil = draw.stencil;
+@@ -1817,16 +1835,18 @@
+             marksLost = false;
+
+             // Shadows aren't drawn over pixels with their own ID, so first remove the marks under those
+-            GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
+-                GX2_COMPARE_FUNC_EQUAL, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
+-                GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+-                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+-            GX2SetStencilMask(0x3F, 0x80, draw.stencil & 0x3F, 0x3F, 0x80, draw.stencil & 0x3F);
+-            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+-            GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+-            drawDraw(draw, HB_GPU_DRAW_MASK_US);
+-            GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
++            if (rejectOwnId) {
++                GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_ALWAYS, TRUE, FALSE,
++                    GX2_COMPARE_FUNC_EQUAL, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
++                    GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
++                    GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
++                GX2SetStencilMask(0x3F, 0x80, draw.stencil & 0x3F, 0x3F, 0x80, draw.stencil & 0x3F);
++                GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
++                GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
++                    NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
++                drawDraw(draw, HB_GPU_DRAW_MASK_US);
++                GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
++            } else exercised |= 4;
+
+             // Then draw them where the marks are left, like translucent pixels, removing the marks they draw over;
+             // polygons with the same ID in a draw can overlap, like the faces of Mario Kart's shadow volumes, and the
+@@ -2869,8 +2889,60 @@
+     }
+     constexpr int bands = 3, rowsPerBand = 192 / bands;
+     OSTime bandStamp[bands - 1] = {};
+-    bool native = false; // Whether the high-res frame was copied down to the DS's resolution
+-    {
++    // A triangle covers a sample at most once. Also accept two triangles
++    // sharing an exact diagonal of an axis-aligned rectangle at constant W.
++    auto singleCoverage = [&](const GpuDraw &d) {
++        if (d.lines || d.quads || d.rows || d.band) return false;
++        if (d.count == 3) return true;
++        if (d.count != 6) return false;
++        const GpuVertex *v = vertices + d.first;
++        const float *a = v[0].pos, *b = v[1].pos, *c = v[2].pos, *e = v[5].pos;
++        if (memcmp(a, v[3].pos, 16) || memcmp(c, v[4].pos, 16)) return false;
++        for (int j : {0, 1, 2, 5}) {
++            const float *p = v[j].pos;
++            if (!(p[3] > 0 && p[3] == a[3] && p[2] >= 0 && p[2] <= p[3] &&
++                    fabsf(p[0]) <= p[3] * 1.01f && fabsf(p[1]) <= p[3] * 1.01f)) return false;
++        }
++        if (a[0] == c[0] || a[1] == c[1]) return false;
++        return (a[0] == b[0] && c[0] == e[0] && a[1] == e[1] && c[1] == b[1]) ||
++               (a[1] == b[1] && c[1] == e[1] && a[0] == e[0] && c[0] == b[0]);
++    };
++    auto independentLayers = [&]() {
++        uint64_t ids = 0;
++        for (const auto &d : draws) {
++            if (d.shadow || d.depthEqual || d.split) return false;
++            if (d.solid) continue; // Solid IDs never carry the translucent flag.
++            uint64_t bit = 1ULL << (d.stencil & 63);
++            if ((ids & bit) || !singleCoverage(d)) return false;
++            ids |= bit;
++        }
++        return ids != 0;
++    };
++
++    // Balance the four modes in eight-frame blocks. Periodically replay the
++    // same geometry with both changes disabled and publish the reference.
++    constexpr unsigned order[] = {0,1,3,2, 1,2,0,3, 2,3,1,0, 3,0,2,1};
++    const bool eligible = msaa && tiled && scale3D == 4 && !bitmap && !fog && !clearUnblended;
++    unsigned mode = eligible ? order[(frameCount / 8) % 16] : 0;
++    constexpr unsigned fullBytes = 1024 * 768 * 4, nativeBytes = 256 * 192 * 4;
++    bool compare = mode && frameCount % 8 == 7;
++    uint8_t *saved = compare && frameColor.surface.imageSize == fullBytes &&
++        frameNative.surface.imageSize == nativeBytes ? (uint8_t*)malloc(fullBytes + nativeBytes) : nullptr;
++    unsigned check = compare && !saved ? 8 : 0;
++    uint32_t elapsed = 0;
++    bool native = false;
++    for (int replay = 0; replay <= int(saved != nullptr); ++replay) {
++        if (replay) {
++            // The native copy rebound texture slot 0. An untextured first draw
++            // sets bound.valid without binding a texture. Start the replay with
++            // the same empty draw cache as the original frame.
++            bound = {};
++            started = clearedMS = marksLost = false;
++            masksFirst = masksEnd = 0;
++            lastShadowId = -1;
++            sentTextures = sentVertices = sentRows = sentDraws = 0;
++            colorRead.surface.image = frameColor.surface.image;
++        }
+         // Draw the frame while holding GX2, setting this context's state up again after clearing
+         HB_ADD_US(HB_GPU_POSTLOOP_US, hbPostLoop);
+         HB_ADD_US(HB_GPU_BUILD_US, hbBuild);
+@@ -2886,6 +2958,11 @@
+             showBuilt();
+             for (int pass = msaa ? 0 : 1; pass < 2; pass++) {
+                 if (pass == 1 && msaa && !writeAttribs) break;
++                skipFlatAlpha = !pass && !replay && (mode & 1) && alphaMin == 0;
++                checkShadowIds = !pass && !replay && (mode & 2);
++                skipColorStencil = checkShadowIds && independentLayers();
++                if (skipColorStencil) exercised |= 2;
++                writtenIds = 1ULL << (clearStencil & 63);
+                 setupPass(pass);
+                 HB_LAP(HB_GPU_PASS_CLEAR_US);
+                 size_t end = draws.size();
+@@ -3257,6 +3334,19 @@
+             }
+         }
+         waitForGpu(submitted);
++        if (!replay) elapsed = uint32_t(OSGetSystemTick()) - renderStart;
++        if (saved) {
++            DCInvalidateRange(target, fullBytes);
++            DCInvalidateRange(frameNative.surface.image, nativeBytes);
++            if (!replay) {
++                memcpy(saved, target, fullBytes);
++                memcpy(saved + fullBytes, frameNative.surface.image, nativeBytes);
++            } else {
++                check = 1;
++                if (memcmp(saved, target, fullBytes)) check |= 2;
++                if (!native || memcmp(saved + fullBytes, frameNative.surface.image, nativeBytes)) check |= 4;
++            }
++        }
+         HB_ADD_US(HB_GPU_DRAW_US, hbDraw);
+ #ifdef FRAME_CAPTURE
+         FrameCapture::render(renderer->captureId).endTime = OSGetSystemTime();
+@@ -3432,6 +3522,9 @@
+         }
+     }
+ #endif
++    free(saved);
++    const uint32_t trialFlags = (mode << 12) | (exercised << 16) | (check << 20) |
++        (eligible ? 1u << 24 : 0) | ((frameCount % 8) << 25);
+     // Publish all rows after the GPU and any debug reads have finished.
+     renderer->hardwareDone();
+ }
