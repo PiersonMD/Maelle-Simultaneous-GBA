@@ -289,7 +289,7 @@ struct RenderTargets {
     GX2ColorBuffer msaaColor{}; // Multisampled buffers, which anti-aliasing draws the polygons into and averages down
     GX2ColorBuffer msaaAttribs{}; // Never kept, but render targets drawn together have to be multisampled alike
     GX2DepthBuffer msaaDepth{};
-    GX2Surface resolved{}; // The averaged colors, before they're copied to the linear color buffer
+    GX2Surface resolved{}; // Intermediate resolve for frames without a pooled tiled target
 
     bool init(int scale, const RenderTargets *storage);
     bool initMultisampling(const RenderTargets *storage);
@@ -1194,7 +1194,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     uint32_t *target = renderer->getHardwareTarget();
     bool tiled = false;
 #if !defined(GPU_CRC) && !defined(GPU_DUMP) && !defined(FRAME_CAPTURE)
-    if (scale3D > 1 && target && !dsAntiAlias && !msaa &&
+    if (scale3D > 1 && target && !dsAntiAlias &&
             frameColor.surface.imageSize <= Gpu::maxHiResPixels * sizeof(uint32_t) &&
             frameNative.surface.pitch == 256 && frameNative.surface.imageSize <= 256 * 192 * sizeof(uint32_t) &&
             !((uintptr_t)target & (frameColor.surface.alignment - 1)) &&
@@ -1453,6 +1453,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     };
 
     auto pixelShader = [&](WHBGfxShaderGroup &group, const GpuDraw &draw) {
+        // The multisampled pass only exports colors. Keep the discard shader on split draws.
+        if (msaa && tiled && !attribs && draw.shader == 1 && &group == &(draw.band ? bandGroups : groups)[1])
+            return liteMod[draw.band].pixelShader;
         if (!depthOnly) return group.pixelShader;
         if (!draw.shader) return depthColor.pixelShader;
         return depthMod[draw.band].pixelShader;
@@ -2796,13 +2799,26 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 if (pass == 1 && msaa && !writeAttribs) break;
                 setupPass(pass);
                 HB_LAP(HB_GPU_PASS_CLEAR_US);
-                for (GpuDraw &draw : draws)
-                    submitDraw(draw);
+                size_t end = draws.size();
+                if (msaa && tiled && pass == 1) {
+                    // The single-sample pass starts with fresh stencil. Once the last
+                    // depth or attribute writer has run, stencil changes alone are unused.
+                    masksFirst = masksEnd = 0;
+                    lastShadowId = -1;
+                    marksLost = false;
+                    while (end && !draws[end - 1].depthWrite && !draws[end - 1].split) --end;
+                }
+                for (size_t i = 0; i < end; ++i)
+                    submitDraw(draws[i]);
 
-                // Average the multisampled colors into the color buffer, through a tiled surface the GPU can resolve to
+                // Resolve directly into the pooled tiled surface when available.
                 if (pass == 0) {
-                    GX2ResolveAAColorBuffer(&view.msaaColor, &view.resolved, 0, 0);
-                    GX2CopySurface(&view.resolved, 0, 0, &frameColor.surface, 0, 0);
+                    if (tiled)
+                        GX2ResolveAAColorBuffer(&view.msaaColor, &frameColor.surface, 0, 0);
+                    else {
+                        GX2ResolveAAColorBuffer(&view.msaaColor, &view.resolved, 0, 0);
+                        GX2CopySurface(&view.resolved, 0, 0, &frameColor.surface, 0, 0);
+                    }
                     GX2SetContextState(state);
                     HB_LAP(HB_GPU_PASS_MSAA_US);
                 }
