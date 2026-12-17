@@ -1286,9 +1286,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         colorMask = (pass == 0 || !msaa) ? GX2_CHANNEL_MASK_RGBA : NO_CHANNELS;
         attribs = writeAttribs && pass == 1;
         GX2SetContextState(state);
-        if (colorMask)
+        if (colorMask && !bitmap)
             GX2ClearColor(&target, clearR, clearG, clearB, clearA);
-        GX2ClearColor(&attribTarget, clearIdValue, clearDepthAttrib, 0, 0);
+        if (attribs && !bitmap) GX2ClearColor(&attribTarget, clearIdValue, clearDepthAttrib, 0, 0);
         GX2ClearDepthStencilEx(&depthTarget, depthClear, (clear >> 24) & 0x3F, GX2_CLEAR_FLAGS_BOTH); // Clear polygon ID
         GX2SetContextState(state);
         GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
@@ -2674,7 +2674,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
             GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS);
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
+            // The depth/stencil clear left bit 7 zero unless a draw used it.
+            if (std::any_of(draws.begin(), draws.end(), [&](const GpuDraw &d) {
+                    return d.shadow || d.depthEqual || (clearUnblended && d.translucent);
+                }))
+                GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
             GX2SetStencilMask(0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
             // Only edges in front of what was drawn mark pixels: a crack shows what's behind the polygons around it,
             // while a pixel drawn by a polygon whose own edge passes there, like the background through a hole in a
