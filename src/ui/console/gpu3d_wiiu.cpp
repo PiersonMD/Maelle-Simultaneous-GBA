@@ -72,7 +72,8 @@ extern const uint8_t gpu3d_color_gsh[], gpu3d_modulate_gsh[], gpu3d_decal_gsh[],
     gpu3d_band_decal_gsh[], gpu3d_band_toon_gsh[], gpu3d_band_toontrans_gsh[], gpu3d_mark_gsh[];
 
 extern const uint8_t gpu3d_depth_color_gsh[], gpu3d_depth_modulate_gsh[],
-    gpu3d_depth_band_modulate_gsh[], gpu3d_depth_fill_gsh[];
+    gpu3d_depth_band_modulate_gsh[], gpu3d_depth_fill_gsh[],
+    gpu3d_lite_modulate_gsh[], gpu3d_lite_band_modulate_gsh[];
 
 std::mutex gx2Mutex;
 
@@ -133,11 +134,16 @@ struct ColorLevels {
 };
 constexpr ColorLevels COLOR_LEVELS;
 
+// Which alpha values a texture's texels have; unknown textures keep both passes.
+constexpr uint8_t HAS_OPAQUE = 1, HAS_PARTIAL = 2;
+constexpr uint8_t UNKNOWN_ALPHA = HAS_OPAQUE | HAS_PARTIAL;
+
 // A run of triangles drawn with the same state
 struct GpuDraw {
     int shader; // 0 = vertex color, 1 = modulate, 2 = decal, 7 = toon or highlight
     GX2Texture *texture; // Null for untextured polygons
     int sampler;
+    uint8_t alphaKinds;
     bool translucent;
     bool depthEqual;
     bool depthWrite;
@@ -327,7 +333,7 @@ private:
     static const uint32_t MAX_EDGE_INDICES = 2048 * 10 * 2; // Enough for every edge of the most polygons
 
     WHBGfxShaderGroup groups[13];
-    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{};
+    WHBGfxShaderGroup depthColor{}, depthMod[2]{}, depthFill{}, liteMod[2]{};
     // The textured shaders for polygons cut into bands, indexed like groups: modulate, decal, translucent modulate, and
     // toon or highlight shading and its translucent version at 7 and 12
     WHBGfxShaderGroup bandGroups[13];
@@ -359,7 +365,9 @@ private:
     bool poolSized = false;
 
     // Decoded textures are kept between frames, and decoded again when the data they came from changes
+    uint8_t lastAlphaKinds = UNKNOWN_ALPHA;
     struct CachedTexture {
+        uint8_t alphaKinds = UNKNOWN_ALPHA;
         GX2Texture *texture;
         uint64_t texelHash, paletteHash;
         uint32_t frame;
@@ -501,7 +509,9 @@ bool Gpu3DWiiU::init() {
     if (!WHBGfxLoadGFDShaderGroup(&depthColor, 0, gpu3d_depth_color_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&depthMod[0], 0, gpu3d_depth_modulate_gsh) ||
         !WHBGfxLoadGFDShaderGroup(&depthMod[1], 0, gpu3d_depth_band_modulate_gsh) ||
-        !WHBGfxLoadGFDShaderGroup(&depthFill, 0, gpu3d_depth_fill_gsh)) return false;
+        !WHBGfxLoadGFDShaderGroup(&depthFill, 0, gpu3d_depth_fill_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&liteMod[0], 0, gpu3d_lite_modulate_gsh) ||
+        !WHBGfxLoadGFDShaderGroup(&liteMod[1], 0, gpu3d_lite_band_modulate_gsh)) return false;
     for (auto *g : { &depthColor, &depthMod[0], &depthMod[1] })
         g->pixelShader->regs.cb_shader_mask = 0x1F;
 
@@ -979,6 +989,7 @@ GX2Texture *Gpu3DWiiU::getTexture(Gpu3DRenderer *renderer, _Polygon *polygon) {
 
 GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon, uint64_t key) {
     CachedTexture &cached = textures[key];
+    lastAlphaKinds = cached.alphaKinds;
     if (cached.texture && cached.frame == frameCount) return cached.texture;
 
     // Check the texture once per frame, which only takes hashing its data if the texture or palette mappings changed, and
@@ -1049,6 +1060,22 @@ GX2Texture *Gpu3DWiiU::lookUpTexture(Gpu3DRenderer *renderer, _Polygon *polygon,
         table->frame = frameCount;
     }
     renderer->decodeTexture(polygon, (uint32_t*)texture->surface.image, texture->surface.pitch, table ? table->table : nullptr);
+    // Only the two formats with indexed alpha can need separate opaque and translucent passes.
+    // Inspect the decoded image once, stopping as soon as both passes are known to be needed.
+    // Textures decoded at native resolution keep both passes available after a scale change.
+    lastAlphaKinds = cached.alphaKinds = UNKNOWN_ALPHA;
+    if ((fmt == 1 || fmt == 6) && renderer->getScale() > 1) {
+        unsigned kinds = 0;
+        for (int y = 0; y < polygon->sizeT && kinds != (HAS_OPAQUE | HAS_PARTIAL); ++y) {
+            const uint32_t *row = (const uint32_t*)texture->surface.image + y * texture->surface.pitch;
+            for (int x = 0; x < polygon->sizeS; ++x) {
+                uint8_t alpha = row[x] & 0xFF;
+                if (alpha) kinds |= alpha == 255 ? HAS_OPAQUE : HAS_PARTIAL;
+                if (kinds == (HAS_OPAQUE | HAS_PARTIAL)) break;
+            }
+        }
+        lastAlphaKinds = cached.alphaKinds = kinds;
+    }
     HB_ADD_TICKS(HB_GPU_TEX_DECODE_US, hbDecode);
     HB_INC(HB_GPU_TEX_DECODES);
 
@@ -1334,7 +1361,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         GX2ChannelMask colorMask, attribMask;
     } bound = {};
 
-    bool depthOnly = trackClear && !fog && depthEligible;
+    // Strict depth rejects a second visit to full-alpha texels. A transparent
+    // clear also needs the stencil bit that tracks untouched pixels.
+    bool fastSplit = tiled && !msaa && blending && !fog && (trackClear || !clearUnblended);
+    bool depthOnly = fastSplit && trackClear && depthEligible;
     const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
     GX2ChannelMask depthMask = depthOnly ? GX2_CHANNEL_MASK_R : GX2_CHANNEL_MASK_G;
     auto setupPass = [&](int pass) {
@@ -1736,8 +1766,9 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             drawDraw(draw, HB_GPU_DRAW_SHADOW_US);
             return;
         }
-        if (draw.split) {
-            // Draw the opaque pixels first, then the translucent ones with a shader that drops opaque pixels
+        bool simpleSplit = fastSplit && draw.split && draw.shader == 1 && !draw.depthEqual;
+        if (draw.split && (!simpleSplit || (draw.alphaKinds & HAS_OPAQUE))) {
+            // Draw opaque pixels first. The translucent pass excludes them by depth or shader discard.
             // Only modulated textures and toon or highlight shading can give both, since they multiply the texture's
             // alpha by the polygon's, while decal uses the polygon's alpha
             GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, std::max(0.99f, alphaMin));
@@ -1766,7 +1797,14 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 drawDraw(draw, HB_GPU_DRAW_EQUAL_US);
                 GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
             }
-            setShaders((draw.band ? bandGroups : groups)[draw.shader == 7 ? 12 : 3], draw);
+            if (!simpleSplit) setShaders((draw.band ? bandGroups : groups)[draw.shader == 7 ? 12 : 3], draw);
+        }
+        if (simpleSplit) {
+            // With a strict depth test an opaque sample cannot pass twice. It either wrote its
+            // depth or already failed against a closer sample. Keep the same shader without a
+            // discard, and omit the second output entirely for draws that don't write depth.
+            if (!(draw.alphaKinds & HAS_PARTIAL)) return;
+            if (!draw.depthWrite) GX2SetPixelShader(liteMod[draw.band].pixelShader);
         }
         if (draw.translucent && !equalMarks && clearUnblended) {
             // The DS writes translucent pixels over transparent ones without blending. Blending with the clear
@@ -1933,6 +1971,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             draw.solid = !translucent;
             draw.stencil = translucent ? (0x40 | polygon->id) : polygon->id;
             draw.split = translucent && polygon->alpha == 0x3F;
+            draw.alphaKinds = draw.texture ? lastAlphaKinds : UNKNOWN_ALPHA;
             draw.noFog = translucent && !polygon->fog;
 
             // Shadow polygons with ID 0 are masks, which only mark where they're hidden; the first in a row clears

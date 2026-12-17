@@ -10,9 +10,9 @@ Rebuild the `.gsh` after changing its `.psh`, since the build embeds the `.gsh` 
 clause's `CNT`, the number of 64-bit slots including literals, and says what it expected.
 
 Use `gpu3d_mark.vsh` with `gpu3d_mark.psh` for the crack marker. Its fetch shader only supplies the position.
-Use `gpu3d_band.vsh` for the pixel shaders with `_band_` in their name, including the depth variants.
+Use `gpu3d_band.vsh` for the pixel shaders with `_band_` in their name, including the depth and lite variants.
 The depth shaders keep just the 16-bit depth in the second target. The fill shader reads solid coverage
-from color alpha.
+from color alpha. The lite shaders write only color for translucent passes that leave depth unchanged.
 
 ## Packing ALU instructions
 
