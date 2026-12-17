@@ -1173,6 +1173,25 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // Translucent pixels over untouched clear pixels are written unblended when the clear alpha is 0; with the rear-plane
     // bitmap, the clear pixels' depths differ, so that's left out
     bool clearUnblended = !((clear >> 16) & 0x1F) && !bitmap;
+
+    // With strict depth tests, opaque pixels change the clear depth and translucent pixels set the translucent
+    // flag. Start bit 7 set and clear it on every successful write. This saves the draw that finds untouched
+    // pixels before each translucent batch. Shadows and equal-depth draws need that bit for their own marks,
+    // so check the whole list before sending the first chunk.
+    auto translucentPolygon = [](const _Polygon &p) {
+        return (p.alpha && p.alpha < 0x3F) || p.textureFmt == 1 || p.textureFmt == 6;
+    };
+    bool trackClear = false;
+    if (tiled && !msaa && clearUnblended && blending && (wBuffer || clearDepth == 0x7FFF)) {
+        for (int i = 0; i < polygonCount; ++i) {
+            const _Polygon &p = polygons[i];
+            if (p.mode == 3 || p.depthTestEqual) {
+                trackClear = false;
+                break;
+            }
+            trackClear |= translucentPolygon(p);
+        }
+    }
     if (bitmap) {
         // Convert the rear-plane bitmap from texture slots 2 and 3: colors are opaque or transparent by bit 15, and
         // depths are expanded like the clear depth, with the fog flag in bit 15
@@ -1278,6 +1297,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         GX2ChannelMask colorMask, attribMask;
     } bound = {};
 
+    const uint8_t clearStencil = ((clear >> 24) & 0x3F) | (trackClear ? 0x80 : 0);
     auto setupPass = [&](int pass) {
         bound.valid = false;
         GX2ColorBuffer &target = pass ? frameColor : view.msaaColor;
@@ -1289,7 +1309,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         if (colorMask && !bitmap)
             GX2ClearColor(&target, clearR, clearG, clearB, clearA);
         if (attribs && !bitmap) GX2ClearColor(&attribTarget, clearIdValue, clearDepthAttrib, 0, 0);
-        GX2ClearDepthStencilEx(&depthTarget, depthClear, (clear >> 24) & 0x3F, GX2_CLEAR_FLAGS_BOTH); // Clear polygon ID
+        GX2ClearDepthStencilEx(&depthTarget, depthClear, clearStencil, GX2_CLEAR_FLAGS_BOTH);
         GX2SetContextState(state);
         GX2SetColorBuffer(&target, GX2_RENDER_TARGET_0);
         GX2SetColorBuffer(&attribTarget, GX2_RENDER_TARGET_1);
@@ -1560,7 +1580,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 bound.stencilFunc = stencilFunc;
             }
             if (all || bound.stencil != draw.stencil) {
-                GX2SetStencilMask(0x7F, 0x7F, draw.stencil, 0x7F, 0x7F, draw.stencil);
+                uint8_t write = trackClear ? 0xFF : 0x7F;
+                GX2SetStencilMask(0x7F, write, draw.stencil, 0x7F, write, draw.stencil);
                 bound.stencil = draw.stencil;
             }
             if (all || bound.colorMask != colorMask || bound.attribMask != attribMask) {
@@ -1597,7 +1618,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         // With marks, the stencil test passes where the top bit is set, which the reference has clear
         GX2CompareFunction stencilFunc = equalMarks ? GX2_COMPARE_FUNC_NOT_EQUAL :
             draw.solid ? GX2_COMPARE_FUNC_ALWAYS : GX2_COMPARE_FUNC_NOT_EQUAL;
-        uint8_t stencilTest = equalMarks ? 0x80 : 0x7F, stencilWrite = equalMarks ? 0xFF : 0x7F;
+        uint8_t stencilTest = equalMarks ? 0x80 : 0x7F, stencilWrite = (equalMarks || trackClear) ? 0xFF : 0x7F;
         GX2SetColorControl(GX2_LOGIC_OP_COPY, draw.translucent ? 0x01 : 0x00, FALSE, TRUE);
 
         // The stencil buffer's low bits track the polygon ID of each pixel, with a flag if it was translucent,
@@ -1700,27 +1721,28 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             setShaders((draw.band ? bandGroups : groups)[draw.shader == 7 ? 12 : 3], draw);
         }
         if (draw.translucent && !equalMarks && clearUnblended) {
-            // A translucent pixel over one with alpha 0 isn't blended on the DS, so its color is written as it is, which
-            // blending with the clear color here would darken; Bowser's Inside Story's sky turned grey. The untouched
-            // pixels are the ones still at the clear depth without a translucent pixel on them, so the polygon is first
-            // drawn at the clear depth, testing it to be equal, to set the stencil's top bit there; the polygon is then
-            // drawn unblended where it's set, clearing it, and as usual everywhere else, where the ID it wrote stops it
-            // Shadow masks use the same bit, and where a shadow skips pixels of its own ID their marks stay, so the bit
-            // is cleared under the rest of the polygon first; Spirit Tracks' train, whose shadow has the train's ID,
-            // otherwise got its sparkles drawn unblended over it, with their alpha near 0, which showed as black squares
-            if (masksEnd) marksLost = true;
-            GX2SetViewport(0, 0, width, height, depthClear, depthClear);
-            GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_EQUAL, TRUE, FALSE, GX2_COMPARE_FUNC_EQUAL,
-                GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_ZERO, GX2_STENCIL_FUNCTION_ZERO,
-                GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
-                GX2_STENCIL_FUNCTION_KEEP);
-            GX2SetStencilMask(0x40, 0x80, 0x80, 0x40, 0x80, 0x80); // No translucent flag; set the top bit
-            GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
-                NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
-            drawDraw(draw, HB_GPU_DRAW_ALPHA_MARK_US);
-            GX2SetViewport(0, 0, width, height, 0, 1);
+            // The DS writes translucent pixels over transparent ones without blending. Blending with the clear
+            // color would darken them, as it did to the sky in Bowser's Inside Story.
+            if (!trackClear) {
+                // Mark pixels still at clear depth without the translucent flag by drawing at clear depth.
+                // Shadow masks use the same bit, and where a shadow skips pixels of its own ID their marks stay, so the bit
+                // is cleared under the rest of the polygon first; Spirit Tracks' train, whose shadow has the train's ID,
+                // otherwise got its sparkles drawn unblended over it, with their alpha near 0, which showed as black squares
+                if (masksEnd) marksLost = true;
+                GX2SetViewport(0, 0, width, height, depthClear, depthClear);
+                GX2SetDepthStencilControl(TRUE, FALSE, GX2_COMPARE_FUNC_EQUAL, TRUE, FALSE, GX2_COMPARE_FUNC_EQUAL,
+                    GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_ZERO, GX2_STENCIL_FUNCTION_ZERO,
+                    GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
+                    GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetStencilMask(0x40, 0x80, 0x80, 0x40, 0x80, 0x80); // No translucent flag; set the top bit
+                GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                    NO_CHANNELS, NO_CHANNELS, NO_CHANNELS);
+                drawDraw(draw, HB_GPU_DRAW_ALPHA_MARK_US);
+                GX2SetViewport(0, 0, width, height, 0, 1);
+            }
 
-            // The reference has no top bit, so it passes where the bit differs from it and writes it cleared
+            // Draw unblended where bit 7 is set, clearing it. The ID written here stops the blended draw
+            // below from drawing the same pixels again.
             GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x00, FALSE, TRUE);
             GX2SetDepthStencilControl(TRUE, draw.depthWrite, func, TRUE, FALSE, GX2_COMPARE_FUNC_NOT_EQUAL,
                 GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP,
@@ -1836,8 +1858,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             _Polygon *polygon = &polygons[i];
             // Wireframe polygons have alpha 0, and their edges are drawn solid
             bool wireframe = (polygon->alpha == 0);
-            bool translucent = ((polygon->alpha < 0x3F && !wireframe) || polygon->textureFmt == 1 ||
-                polygon->textureFmt == 6);
+            bool translucent = translucentPolygon(*polygon);
             if (translucent != (pass == 1)) continue;
             if (polygon->size < 3) continue;
             if (count + (wireframe ? (polygon->size * 2) : ((polygon->size - 2) * 3)) > MAX_VERTICES) break;
@@ -2674,8 +2695,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
             GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
                 NO_CHANNELS, NO_CHANNELS);
-            // The depth/stencil clear left bit 7 zero unless a draw used it.
-            if (std::any_of(draws.begin(), draws.end(), [&](const GpuDraw &d) {
+            // Reset bit 7 if it tracked untouched pixels or a draw could have left marks there.
+            if (trackClear || std::any_of(draws.begin(), draws.end(), [&](const GpuDraw &d) {
                     return d.shadow || d.depthEqual || (clearUnblended && d.translucent);
                 }))
                 GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 6, QUAD, 1);
