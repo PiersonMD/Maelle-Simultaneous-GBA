@@ -310,6 +310,7 @@ class Gpu3DWiiU: public Gpu3DHardware {
 public:
     bool init();
     ~Gpu3DWiiU() override {
+        if (preparedStamp) GX2WaitTimeStamp(preparedStamp);
         if (msaaState == 1) views[2].freeMultisampling();
         views[2].release();
     }
@@ -353,6 +354,18 @@ private:
     uint8_t fogSettings[35] = {}; // The fog table, offset and shift the densities were made from
     RenderTargets views[3]{}; // 2x (also native), 3x and 4x share the largest view's images
     int msaaState = 0; // 0 until the multisampled buffers are first needed, then 1 if they were made or -1 if not
+    // Only the renderer uses the multisampled targets. All three views share their storage.
+    struct MsaaClear {
+        int scale;
+        uint32_t color;
+        float depth;
+        uint8_t stencil;
+
+        bool operator==(const MsaaClear &other) const {
+            return scale == other.scale && color == other.color && depth == other.depth && stencil == other.stencil;
+        }
+    } prepared{};
+    OSTime preparedStamp = 0;
     GpuVertex *vertices = nullptr;
     RowRecord *rowRecords = nullptr;
     float (*rowCorners)[4] = nullptr; // Which end and whether the bottom, for each corner of a row record's quad
@@ -952,6 +965,8 @@ void Gpu3DWiiU::dropTextures() {
     // Free every texture when a game is closed, so their memory is there for the next game's ROM; nothing is drawing,
     // since there's no core, and the GPU finished with each frame before it was handed back
     while (busy.load()) std::this_thread::yield();
+    if (preparedStamp) GX2WaitTimeStamp(preparedStamp);
+    preparedStamp = 0;
     for (auto &entry: textures) {
         if (entry.second.texture) {
             free(entry.second.texture->surface.image);
@@ -2059,14 +2074,20 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     };
 
 #if !defined(HEARTBEAT) || !defined(GPU_TIMELINE)
-    // Let GX2 clear the multisampled targets while the CPU builds the draw list.
-    // If the UI holds GX2, setupPass clears them as usual. The single-sample
-    // attribute pass always clears its own targets.
-    if (Settings::gpuOverlap && tiled && msaa && !bitmap && polygonCount > 0 && guard.try_lock()) {
+    // Try the previous frame's prediction first. A miss can still overlap the clear with
+    // building the draw list, or fall back to setupPass if the UI holds GX2.
+    const MsaaClear clearValues{scale3D, clear, depthClear, clearStencil};
+    bool canClearEarly = Settings::gpuOverlap && tiled && msaa && !bitmap && polygonCount > 0;
+    bool preclear = canClearEarly && !Settings::frameskip;
+    clearedMS = preclear && preparedStamp && prepared == clearValues;
+    auto clearMS = [&] {
         GX2SetContextState(state);
         GX2ClearColor(&view.msaaColor, clearR, clearG, clearB, clearA);
         GX2ClearDepthStencilEx(&view.msaaDepth, depthClear, clearStencil, GX2_CLEAR_FLAGS_BOTH);
         GX2Flush();
+    };
+    if (canClearEarly && !clearedMS && guard.try_lock()) {
+        clearMS();
         clearedMS = true;
         guard.unlock();
     }
@@ -3241,6 +3262,20 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
         }
         waitForGpu(submitted);
         HB_ADD_US(HB_GPU_DRAW_US, hbDraw);
+#if !defined(HEARTBEAT) || !defined(GPU_TIMELINE)
+        // The previous clear has retired even if this frame didn't use it. Only queue a new
+        // one when the UI hasn't submitted since our draw and isn't building its own frame.
+        // Flush separately so the emulator can use the completed frame immediately.
+        preparedStamp = 0;
+        if (preclear && guard.try_lock()) {
+            if (GX2GetLastSubmittedTimeStamp() == submitted) {
+                clearMS();
+                prepared = clearValues;
+                preparedStamp = GX2GetLastSubmittedTimeStamp();
+            }
+            guard.unlock();
+        }
+#endif
 #ifdef FRAME_CAPTURE
         FrameCapture::render(renderer->captureId).endTime = OSGetSystemTime();
 #endif
