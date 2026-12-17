@@ -1694,7 +1694,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     // On heavy frames, the polygons built so far are sent in pieces while the rest are built, so the GPU draws them
     // in the meantime; GX2 is only taken if it's free, and the context state is set again each time, since the UI can
     // draw in between; draws that were sent can't be extended
-    bool chunked = Settings::gpuOverlap && !msaa && polygonCount >= CHUNK_POLYGONS;
+    // With large targets even a short polygon list can cover the screen. Start
+    // the clears and first draws early enough to overlap building that list.
+    bool large = scale3D >= 3;
+    uint32_t firstChunk = large ? FIRST_CHUNK_VERTICES / 4 : FIRST_CHUNK_VERTICES;
+    bool chunked = Settings::gpuOverlap && !msaa && polygonCount >= (large ? CHUNK_POLYGONS / 4 : CHUNK_POLYGONS);
 #ifdef GPU_DUMP
     chunked = false;
 #endif
@@ -2491,7 +2495,7 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 last->count += draw.count;
             else
                 draws.push_back(draw);
-            if (chunked && count - sentVertices + (rowCount - sentRows) * 4 >= (started ? CHUNK_VERTICES : FIRST_CHUNK_VERTICES)) {
+            if (chunked && count - sentVertices + (rowCount - sentRows) * 4 >= (started ? CHUNK_VERTICES : firstChunk)) {
                 HB_TICK_TIMER(hbSend);
                 sendChunk();
                 HB_ADD_TICKS(HB_GPU_SEND_US, hbSend);
