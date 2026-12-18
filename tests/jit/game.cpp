@@ -716,12 +716,12 @@ static void writeProfile() {
 int main(int argc, char **argv) {
     if (argc < 5) {
         printf("Usage: game <system files folder> <NDS or GBA ROM, or - for none> <interp|portable|native|clear|set> <frames> [fast] [dsi] [firmware] [press=N] "
-            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [state=save:load] [statefile=path] [bestates=path:N,...] [from=N] [countfrom=N] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres|highres=3|highres=4] [scale=frame:factor] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
+            "[start=N] [touch=N] [trace=frame] [ppm=path] [shots=N] [sd=path] [dsplle] [mictone=Hz[:amplitude]] [micfile=path:frame] [blow=from:to] [frameskip=N] [slot2=N] [state=save:load] [statefile=path] [bestates=path:N,...] [from=N] [countfrom=N] [headphones=N] [lid=close:open] [results=path] [ram=path] [melondump=path] [dump=address:size:path] [dump9=address:size:path] [audio] [wav=path] [ring] [ringwav=path] [late=frame:refreshes,...] [keys=frame:key,...] [taps=frame:x:y,...] [drags=frame:x1:y1:x2:y2:frames,...] [wifi] [realtime] [live] [window] [input] [exact] [highres|highres=3|highres=4] [scale=frame:factor] [worker3d] [romtest=path] [keepram=path] [resetram=path]\n");
         return 2;
     }
     std::string files = argv[1], mode = argv[3];
     int frames = atoi(argv[4]), shots = 0, headphones = -1, lidClose = -1, lidOpen = -1, press = 0, startKey = 0, touch = 0, traceFrom = -1;
-    int stateSave = -1, stateLoad = -1, from = 0, countFrom = -1, micTone = 0, micAmp = 8000, micFrom = 0, blowFrom = -1, blowTo = -1, frameskip = 0;
+    int stateSave = -1, stateLoad = -1, from = 0, countFrom = -1, micTone = 0, micAmp = 8000, micFrom = 0, blowFrom = -1, blowTo = -1, frameskip = 0, slot2 = 0;
     std::string micFile;
     bool fast = false, dsi = false, firmware = false, window = false, wifi = false, realtime = false, input = false;
     bool threads = false, worker3D = false, stress = false, audio = false;
@@ -781,6 +781,7 @@ int main(int argc, char **argv) {
             micFrom = atoi(arg.c_str() + arg.rfind(':') + 1);
         }
         else if (arg.rfind("frameskip=", 0) == 0) frameskip = atoi(arg.c_str() + 10); // Skip N of every N + 1 frames
+        else if (arg.rfind("slot2=", 0) == 0) slot2 = atoi(arg.c_str() + 6); // The GBA slot accessory, as numbered in Slot2Device
         else if (arg.rfind("blow=", 0) == 0) sscanf(arg.c_str() + 5, "%d:%d", &blowFrom, &blowTo); // Hold the blow hotkey
         else if (arg.rfind("state=", 0) == 0) { // Save a state before one frame and load it before another
             stateSave = atoi(arg.c_str() + 6);
@@ -890,6 +891,7 @@ int main(int argc, char **argv) {
     Settings::jit = mode != "interp";
     Settings::fastTiming = fast;
     Settings::frameskip = frameskip;
+    Settings::slot2Device = slot2;
     Settings::dsiMode = dsi;
     Settings::directBoot = !firmware;
     Settings::savesFolder = 1;
