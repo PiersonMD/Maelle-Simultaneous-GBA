@@ -412,6 +412,8 @@ private:
     RowRecord *rowRecords = nullptr;
     float (*rowCorners)[4] = nullptr; // Which end and whether the bottom, for each corner of a row record's quad
     uint16_t *edgeIndices = nullptr; // The vertices of solid polygons' edges, for finding cracks between polygons
+    // The edges of polygons with full alpha whose textures have translucent texels, which edge marking needs too
+    uint16_t *ownEdgeIndices = nullptr;
 
     // Textures no longer used are kept by size to be decoded into again, instead of freed and allocated; up to a quarter of
     // the memory malloc has left when a game's first frame is drawn, after its ROM has taken its share, so games that change
@@ -692,7 +694,8 @@ bool Gpu3DWiiU::init() {
     memcpy(rowCorners, corners, sizeof(corners));
     DCFlushRange(rowCorners, sizeof(corners));
     edgeIndices = (uint16_t*)MEMAllocFromDefaultHeapEx(MAX_EDGE_INDICES * sizeof(uint16_t), GX2_INDEX_BUFFER_ALIGNMENT);
-    if (!edgeIndices) return false;
+    ownEdgeIndices = (uint16_t*)MEMAllocFromDefaultHeapEx(MAX_EDGE_INDICES * sizeof(uint16_t), GX2_INDEX_BUFFER_ALIGNMENT);
+    if (!edgeIndices || !ownEdgeIndices) return false;
     state = (GX2ContextState*)MEMAllocFromDefaultHeapEx(sizeof(GX2ContextState), GX2_CONTEXT_STATE_ALIGNMENT);
     if (!edgeTexture.surface.image || !fogTexture.surface.image || !state) return false;
     GX2SetupContextStateEx(state, TRUE);
@@ -1291,6 +1294,10 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
     bool fillCracks = disp3DCnt & (BIT(4) | BIT(5));
 #endif
     uint32_t edgeCount = 0;
+    // Edge marking only marks pixels on polygons' outlines, like the DS, which sets an edge flag only there; a polygon
+    // whose outline couldn't be listed leaves the old way on, which marks any solid pixel next to another ID
+    uint32_t ownEdgeCount = 0;
+    bool edgesFull = false;
     int stripRows = 0; // How many rows polygons have been drawn in this frame, which is limited to keep frames quick
     bool writeAttribs = gpuEdges || fog || dsAntiAlias || fillCracks;
 
@@ -2630,7 +2637,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                     rowFrom[i] = from;
                 }
 
-                bool crackEdges = fillCracks && draw.solid && edgeCount + n * 4 <= MAX_EDGE_INDICES;
+                uint16_t *bandList = !fillCracks ? nullptr : draw.solid ? edgeIndices :
+                    (gpuEdges && draw.split) ? ownEdgeIndices : nullptr;
+                uint32_t &bandCount = (bandList == edgeIndices) ? edgeCount : ownEdgeCount;
+                bool crackEdges = bandList && bandCount + n * 4 <= MAX_EDGE_INDICES;
+                if (bandList && !crackEdges) edgesFull = true;
                 for (int i = 0; i + 1 < rowsUsed; i++) {
                     int left = leftEdge[i], right = rightEdge[i];
                     if (!usable(i)) continue;
@@ -2701,8 +2712,8 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                             if (bottomPoint && u == 3) u = 2;
                             if (bottomPoint && v == 3) v = 2;
                             if (at[u] < 0 || at[v] < 0 || at[u] == at[v]) return;
-                            edgeIndices[edgeCount++] = at[u];
-                            edgeIndices[edgeCount++] = at[v];
+                            bandList[bandCount++] = at[u];
+                            bandList[bandCount++] = at[v];
                         };
                         addEdge(0, 3);
                         if (!topPoint || !bottomPoint) addEdge(1, 2);
@@ -2879,13 +2890,17 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
 
             // List the polygon's edges, using the fan's vertices: the first triangle has the first 3 polygon vertices,
             // and the last vertex of each later one is the next polygon vertex
-            if (fillCracks && draw.solid && !wireframe && !strips && !band && edgeCount + polygon->size * 2 <= MAX_EDGE_INDICES) {
+            uint16_t *fanList = (!fillCracks || wireframe || strips || band) ? nullptr : draw.solid ? edgeIndices :
+                (gpuEdges && draw.split) ? ownEdgeIndices : nullptr;
+            uint32_t &fanCount = (fanList == edgeIndices) ? edgeCount : ownEdgeCount;
+            if (fanList && fanCount + polygon->size * 2 <= MAX_EDGE_INDICES) {
                 auto fanVertex = [&](int k) { return draw.first + ((k < 2) ? k : ((k - 2) * 3 + 2)); };
                 for (int k = 0; k < polygon->size; k++) {
-                    edgeIndices[edgeCount++] = fanVertex(k);
-                    edgeIndices[edgeCount++] = fanVertex((k + 1) % polygon->size);
+                    fanList[fanCount++] = fanVertex(k);
+                    fanList[fanCount++] = fanVertex((k + 1) % polygon->size);
                 }
             }
+            else if (fanList) edgesFull = true;
 
             // Merge the triangles into the last draw if the state is the same; a polygon that added none, like one
             // drawn a row at a time whose rows were all empty, adds no draw, unless it starts a group of shadow masks,
@@ -3141,6 +3156,56 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
             HB_LAP(HB_GPU_PASS_FILL_US);
         }
 
+        // The DS only marks a pixel as an edge if it's on its polygon's outline, so the inside of a polygon, where an
+        // opaque texel meets a translucent or transparent one that shows another ID behind, isn't outlined; marking every
+        // solid pixel next to another ID drew lines along texel edges in Solatorobo's clouds (issue 65). Mark the
+        // polygons' own outlines in the stencil's top bit for the edge pass to test: lines along each solid polygon's
+        // edges, a little nearer than they are so they pass over their own polygon, and whole draws for polygons drawn
+        // a row at a time or as wireframe, which have no outline listed, so those are marked as before
+        bool ownEdges = gpuEdges && fillCracks && !edgesFull;
+        if (ownEdges) {
+            clearAllMarks();
+            WHBGfxShaderGroup &mark = markGroup;
+            GX2SetFetchShader(&mark.fetchShader);
+            GX2SetVertexShader(mark.vertexShader);
+            GX2SetPixelShader(mark.pixelShader);
+            GX2SetDepthStencilControl(TRUE, FALSE, wBuffer ? GX2_COMPARE_FUNC_GEQUAL : GX2_COMPARE_FUNC_LEQUAL, TRUE,
+                FALSE, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
+                GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+            GX2SetStencilMask(0x80, 0x80, 0x80, 0x80, 0x80, 0x80);
+            GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+            GX2SetTargetChannelMasks(NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
+                NO_CHANNELS, NO_CHANNELS);
+            // Nearer by more than the cracks' margin is farther: W-buffer depths by 1/8 of themselves and Z by 1/256 of
+            // its range, so steep polygons' edges still pass over the pixels next to them
+            if (wBuffer)
+                GX2SetViewport(0, 0, width, height, -1.0f / 16, 1.0f + 1.0f / 16);
+            else
+                GX2SetViewport(0, 0, width, height, -1.0f / 512, 1.0f - 1.0f / 512);
+            GX2SetLineWidth(2.0f);
+            if (edgeCount)
+                GX2DrawIndexedEx(GX2_PRIMITIVE_MODE_LINES, edgeCount, GX2_INDEX_TYPE_U16, edgeIndices, 0, 1);
+            if (ownEdgeCount) {
+                GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ownEdgeIndices, ownEdgeCount * sizeof(uint16_t));
+                GX2DrawIndexedEx(GX2_PRIMITIVE_MODE_LINES, ownEdgeCount, GX2_INDEX_TYPE_U16, ownEdgeIndices, 0, 1);
+            }
+            GX2SetViewport(0, 0, width, height, 0, 1);
+
+            // Polygons without a listed outline are marked whole where they're the front surface
+            GX2SetDepthStencilControl(TRUE, FALSE, wBuffer ? GX2_COMPARE_FUNC_GEQUAL : GX2_COMPARE_FUNC_LEQUAL, TRUE,
+                FALSE, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_REPLACE, GX2_STENCIL_FUNCTION_KEEP,
+                GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS, GX2_STENCIL_FUNCTION_KEEP,
+                GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+            GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, alphaMin);
+            for (GpuDraw &draw : draws) {
+                if (!(draw.solid || draw.split) || !(draw.rows || draw.quads || draw.lines) || draw.shadow) continue;
+                bindDraw(draw);
+                drawDraw(draw);
+            }
+            HB_LAP(HB_GPU_PASS_OUTLINE_US);
+        }
+
         auto finishRows = [&](int first, int end) {
             if (streamRows) {
                 // AA reads one row beyond its bottom edge. Mark that row now
@@ -3171,9 +3236,11 @@ void Gpu3DWiiU::renderFrame(Gpu3DRenderer *renderer) {
                 // those get a small fixed margin like the DS's depth test for equal values
                 float margin[] = { wBuffer ? (1.0f + 1.0f / 256) : 1.0f, wBuffer ? 0.0f : 0x200, 0, 0 };
                 GX2SetPixelUniformReg(0, 4, margin);
-                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS,
+                // Only pixels on polygons' outlines, marked above, can be edges
+                GX2SetDepthStencilControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS, ownEdges, FALSE, GX2_COMPARE_FUNC_EQUAL,
                     GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_COMPARE_FUNC_ALWAYS,
                     GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP, GX2_STENCIL_FUNCTION_KEEP);
+                GX2SetStencilMask(0x80, 0, 0x80, 0x80, 0, 0x80);
                 GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
                 GX2SetColorControl(GX2_LOGIC_OP_COPY, 0x01, FALSE, TRUE);
                 GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS, NO_CHANNELS,
