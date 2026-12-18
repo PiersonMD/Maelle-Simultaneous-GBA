@@ -62,6 +62,7 @@ public:
     // The GBA slot's memory as the CPU with access to it sees it; the maps point straight at ROM and expansion RAM
     uint8_t *getRom(uint32_t address);
     uint8_t *getRam(uint32_t address);
+    bool mapsPages(); // Whether getRom or getRam can give anything, so handing the slot over changes the maps
     template <typename T> T romRead(bool arm7, uint32_t address);
     template <typename T> void romWrite(bool arm7, uint32_t address, T value);
     template <typename T> T sramRead(bool arm7, uint32_t address);

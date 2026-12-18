@@ -2940,7 +2940,9 @@ void Memory::writeExMemCnt(uint16_t mask, uint16_t value) {
             updateMap9(0x8000000, 0xB000000);
             updateMap7(0x8000000, 0xB000000);
         }
-        else {
+        else if (core->slot2.mapsPages()) {
+            // Without a GBA cart or expansion RAM every page of the slot is unmapped for both CPUs, so there's
+            // nothing to move; Arkanoid DS hands the paddle over this way many times a frame
             remapSlot2();
         }
     }

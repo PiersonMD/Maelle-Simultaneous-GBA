@@ -184,6 +184,11 @@ uint8_t *Slot2::getRam(uint32_t address) {
     return &ram[address & 0x7FFFFF];
 }
 
+bool Slot2::mapsPages() {
+    // Only a GBA cart's ROM and the expansion RAM are ever mapped; accessories like the paddle only use the slow path
+    return ram || core->cartridgeGba.getRomSize() > 0;
+}
+
 uint16_t Slot2::read16(bool arm7, uint32_t address) {
     // Read the GPIO registers if the game made them readable
     uint32_t offset = address & 0x1FFFFFF;
