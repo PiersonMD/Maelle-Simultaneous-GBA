@@ -35,14 +35,21 @@ public:
 
     // Set by frontends while a second display is available; arrangements 4 and 5 then give it the bottom screen, like
     // single screen arrangement, and are horizontal and vertical otherwise
+    // Arrangements 6 and 7 are horizontal and vertical on the TV, and always only the bottom screen on the GamePad
     static bool splitDisplays;
     // Whether screen sizing makes the bottom screen the larger one, or the one shown on the TV with a single screen
     static bool bottomFavoured() { return screenSizing == 2 || screenSizing == 4; }
 
     static int arrangement() {
+        // Give the TV's arrangement, which is also the GamePad's unless only the TV shows both screens
         if (screenArrangement < 4) return screenArrangement;
+        if (bothOnTvOnly()) return (screenArrangement == 6) ? 2 : 1;
         return splitDisplays ? 3 : (screenArrangement == 4) ? 2 : 1;
     }
+
+    static bool bothOnTvOnly() { return screenArrangement >= 6; }
+    // Whether the GamePad's screen is the bottom one, when it shows a single screen
+    static bool gamepadBottom() { return bothOnTvOnly() || !bottomFavoured(); }
 
     int winWidth = 0, winHeight = 0;
     int minWidth = 0, minHeight = 0;

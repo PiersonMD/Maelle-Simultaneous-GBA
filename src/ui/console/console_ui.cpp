@@ -561,7 +561,7 @@ void ConsoleUI::updateLayout(ScreenLayout *gamepad) {
         layout.update(uiWidth, uiHeight, gbaMode);
         if (gamepad) {
             gamepad->frameHinge = (frameColor != 0);
-            gamepad->singleIsBottom = gbaMode || !ScreenLayout::bottomFavoured();
+            gamepad->singleIsBottom = gbaMode || ScreenLayout::gamepadBottom();
             gamepad->update(gamepad->winWidth, gamepad->winHeight, gbaMode);
             updateFrames(gamepad);
         }
@@ -887,9 +887,12 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
             int width = screensComposed ? (composedHigh ? 256 * scale3D : 256) : (256 << shift);
             int height = screensComposed ? (composedHigh ? 192 * scale3D : 192) : (192 << shift);
             if (showTop) {
+                // Leave the top screen out on the GamePad if only the TV shows both
+                if (ScreenLayout::bothOnTvOnly()) drawDisplays = 1;
                 drawLastScreen = screensComposed ? (ghost ? composedLast[0] : nullptr) : lastTopTexture;
                 drawTexture(screensComposed ? composed[0] : topTexture, 0, 0, width, height, layout.topX, layout.topY,
                     layout.topWidth, layout.topHeight, Settings::screenFilter, layout.rotation, color);
+                drawDisplays = 3;
             }
             if (showBot) {
                 drawLastScreen = screensComposed ? (ghost ? composedLast[1] : nullptr) : lastBotTexture;
@@ -1523,10 +1526,12 @@ void ConsoleUI::updateFrames(ScreenLayout *gamepad) {
     // A split display shows the same half of the system as its screen, and GBA mode splits them like the top and bottom
     ScreenFrame::Screen screens[2][2];
     ScreenLayout *layouts[] = { &layout, gamepad };
-    int count = (gbaMode || ScreenLayout::arrangement() == 3) ? 1 : 2;
+    int tvCount = (gbaMode || ScreenLayout::arrangement() == 3) ? 1 : 2;
+    const int counts[] = { tvCount, ScreenLayout::bothOnTvOnly() ? 1 : tvCount };
     for (int i = 0; i < 2; i++) {
         ScreenLayout &l = *layouts[i];
-        bool bottom = (count == 2) ? false : gbaMode ? (i == 1) : (ScreenLayout::bottomFavoured() != (i == 1));
+        bool bottom = (counts[i] == 2) ? false : gbaMode ? (i == 1) :
+            (i == 1) ? ScreenLayout::gamepadBottom() : ScreenLayout::bottomFavoured();
         screens[i][0] = { float(l.topX), float(l.topY), float(l.topWidth), float(l.topHeight), bottom };
         screens[i][1] = { float(l.botX), float(l.botY), float(l.botWidth), float(l.botHeight), true };
     }
@@ -1537,7 +1542,7 @@ void ConsoleUI::updateFrames(ScreenLayout *gamepad) {
     float next[1 + 2 * 2 * 5] = { float(frameColor) };
     for (int i = 0; i < 4; i++) {
         const ScreenFrame::Screen &screen = screens[i / 2][i & 1];
-        const float values[] = { screen.x, screen.y, screen.width, screen.height, float(screen.bottom + count * 2) };
+        const float values[] = { screen.x, screen.y, screen.width, screen.height, float(screen.bottom + counts[i / 2] * 2) };
         memcpy(&next[1 + i * 5], values, sizeof(values));
     }
     if (!memcmp(last, next, sizeof(next))) return;
@@ -1561,8 +1566,8 @@ void ConsoleUI::updateFrames(ScreenLayout *gamepad) {
         if (!pixels) continue;
         // Like the real system's one hinge, the lights go under the top screen, so a display that only shows the bottom
         // screen has none
-        bool top = (count == 2 || !screens[i][0].bottom);
-        ScreenFrame::draw(pixels, width, height, frameColor - 1, screens[i], count, top, lightPatches[i],
+        bool top = (counts[i] == 2 || !screens[i][0].bottom);
+        ScreenFrame::draw(pixels, width, height, frameColor - 1, screens[i], counts[i], top, lightPatches[i],
             &_binary_src_ui_console_images_font_bmp_start, charWidths);
         frameTextures[i] = createTexture(pixels, width, height);
         delete[] pixels;
@@ -1572,7 +1577,7 @@ void ConsoleUI::updateFrames(ScreenLayout *gamepad) {
     {
         std::lock_guard<FileLock> fileGuard(fileLock());
         if (FILE *log = fopen((Settings::basePath + "/frameart.txt").c_str(), "a")) {
-            fprintf(log, "Color %d, %dx%d, %d screens: %.1f ms\n", frameColor, uiWidth, uiHeight, count,
+            fprintf(log, "Color %d, %dx%d, %d screens: %.1f ms\n", frameColor, uiWidth, uiHeight, tvCount,
                 OSTicksToMicroseconds(OSGetSystemTime() - start) / 1000.0);
             fclose(log);
         }
@@ -2572,7 +2577,7 @@ void ConsoleUI::settingsMenu() {
     const std::vector<std::string> rotateOn = { "Both", "TV Only", "GamePad Only" };
     const std::vector<std::string> rotateCamera = { "Off", "Crop", "Black Bars" };
     const std::vector<std::string> arrangement = { "Automatic", "Vertical", "Horizontal", "Single Screen",
-        "TV + GamePad (Horizontal)", "TV + GamePad (Vertical)" };
+        "TV + GamePad (Horizontal)", "TV + GamePad (Vertical)", "Horizontal (TV Only)", "Vertical (TV Only)" };
     const std::vector<std::string> sizing = { "Even", "Enlarge Top", "Enlarge Bottom", "Lean Top", "Lean Bottom" };
     const std::vector<std::string> gap = { "None", "Quarter", "Half", "Full" };
     const std::vector<std::string> filter = { "Nearest", "Sharp", "Linear", "LCD Grid" };

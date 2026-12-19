@@ -121,7 +121,7 @@ void ScreenLayout::update(int winWidth, int winHeight, bool gbaMode, bool splitS
     if (rotation)
         SWAP(width, height);
 
-    if (arrangement() == 3 || gba || splitScreens) { // Single screen
+    if (arrangement() == 3 || (gamepad && bothOnTvOnly()) || gba || splitScreens) { // Single screen
         // Set the minimum dimensions for the layout
         minWidth = width;
         minHeight = height;
