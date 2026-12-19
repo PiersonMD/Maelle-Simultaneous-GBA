@@ -149,8 +149,7 @@ void Memory::saveState(FILE *file) {
 }
 
 Memory::Memory(Core *core): core(core) {
-    // Allocate main RAM for the mode the core will run in, since DS mode only uses 4MB of it
-    allocRam(Settings::dsiMode);
+    // Main RAM is allocated by the core once it knows its mode, since DS mode only uses 4MB of it
 }
 
 Memory::~Memory() {

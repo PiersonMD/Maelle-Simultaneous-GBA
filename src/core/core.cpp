@@ -145,6 +145,12 @@ Core::Core(std::string ndsRom, std::string gbaRom, int id, int ndsRomFd, int gba
     // whatever the setting, and DSiWare (title ID bit 2 at 234h) starts directly, since the DSi menu can't launch it
     dsiMode = Settings::dsiMode;
     directBoot = Settings::directBoot;
+
+    // The DSi has no GBA slot and its menu can't start GBA games, or Game Boy ones in MiGoomba, so without direct boot
+    // they start from the DS firmware instead
+    if (!directBoot && ndsRom == "" && ndsRomFd == -1 && (gbaRom != "" || gbaRomFd != -1))
+        dsiMode = false;
+
     if (ndsRom != "") {
         uint8_t header[0x238] = {};
         std::lock_guard<FileLock> guard(fileLock());
