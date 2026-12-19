@@ -159,6 +159,8 @@ std::condition_variable ConsoleUI::cond;
 std::mutex ConsoleUI::mutex;
 
 int ConsoleUI::fpsLimiterBackup = 0;
+uint32_t ConsoleUI::gameKeys = 0;
+std::atomic<uint32_t> ConsoleUI::keysBlocked(0);
 std::atomic<uint32_t> ConsoleUI::keysTaken(0);
 uint32_t ConsoleUI::slot2Taken = 0;
 std::mutex ConsoleUI::displayMutex;
@@ -329,6 +331,9 @@ uint32_t ConsoleUI::getInputPress() {
     uint32_t held = getInputHeld();
     uint32_t pressed = held & ~buttons;
     buttons = held;
+
+    // Forget the game's buttons that are released while it's stopped
+    if (!running) gameKeys &= held;
     return pressed;
 }
 
@@ -1090,8 +1095,9 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
             openMenu = true;
         }
         if (openMenu) homeHeld = false;
-        pressed &= ~homeKey;
-        held &= ~homeKey;
+        uint32_t blocked = keysBlocked.load() | homeKey;
+        pressed &= ~blocked;
+        held &= ~blocked;
 
         // Give the GBA slot's accessory its input
         updateSlot2(pressed, held);
@@ -4248,6 +4254,10 @@ void ConsoleUI::startCore() {
     updateLayout(gamepadLayout);
     holdFrames = !core->gbaMode && Settings::hardware3D && Gpu3DRenderer::hardware &&
         Settings::gpuAntiAlias == 1 && Settings::scale3D() > 1 && !Settings::frameskip;
+
+    // Keep buttons pressed in a menu, like the one that closed it, from the game until they're released
+    // Those held in the game since before it stopped stay held, like a direction during a quick save
+    keysBlocked.store(getInputHeld() & ~(gameKeys | homeKey));
     running = true;
 
     // Generated code only runs on core 1, and running threads can't be moved between cores, so create
@@ -4388,10 +4398,15 @@ void ConsoleUI::runCore() {
 void ConsoleUI::earlyInput() {
     // Give the game the keys as they are right before its frame, instead of after the UI draws, which games mostly
     // read just after; presses go in when they're new and releases whenever, like the UI does it
-    static uint32_t last = 0;
-    uint32_t held = readInputEarly() & ~(keysTaken.load() | homeKey);
-    uint32_t pressed = held & ~last;
-    last = held;
+    uint32_t held = readInputEarly();
+    uint32_t blocked = keysBlocked.load() & held;
+    keysBlocked.store(blocked);
+    held &= ~(blocked | homeKey);
+    uint32_t pressed = held & ~gameKeys;
+    gameKeys = held;
+    uint32_t taken = keysTaken.load();
+    pressed &= ~taken;
+    held &= ~taken;
     for (int i = INPUT_A; i < INPUT_MENU; i++) {
         if (pressed & keyBinds[i])
             core->input.pressKey(i);

@@ -210,6 +210,8 @@ public:
     static uint32_t getInputPress();
     static uint32_t readInputEarly();
     static void earlyInput();
+    static uint32_t gameKeys; // Buttons held in the game, and while it's stopped, those still held since then
+    static std::atomic<uint32_t> keysBlocked; // Buttons pressed in a menu, kept from the game until they're released
     static std::atomic<uint32_t> keysTaken; // Buttons the UI takes from the game, for the pointer or slot 2 accessories
     static uint32_t slot2Taken;
 
