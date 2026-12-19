@@ -8,13 +8,13 @@ It's a Wii U-only fork of [NooDS](https://github.com/Hydr8gon/NooDS) by Hydr8gon
 <p align="center"><img src="screenshots/pokemon-black.webp" width="640" alt="Pokémon Black running on a TV and the Wii U GamePad, with the Screen Frame setting on"></p>
 
 ### Highlights
-- **Fast:** a JIT for both CPUs, and 3D drawn by the Wii U's GPU, in high resolution if you like
+- **Fast:** a JIT for both CPUs, and 3D drawn by the Wii U's GPU, at up to 4 times the DS's resolution
 - **TV and GamePad:** the top screen on the TV and the bottom one on the GamePad, or both on either, with an optional DSi frame
   around them whose lights work
 - **Easy to use:** games listed by their titles and icons, menus you can use by touch, HOME for the pause menu,
   and the right stick as a touch pointer
 - **DSi:** the DSi menu, DSi games and DSiWare, with the cameras, microphone and SD card
-- **Game Boy and GBA:** with rumble, cartridge clocks and solar sensors
+- **Game Boy and GBA:** with rumble, cartridge clocks, solar sensors and motion controls
 - **Online play** through replacement services for Nintendo WFC
 - **Save states** with pictures, **cheats** for DS games, and settings for a single game
 - **Save sync** with a real DSi over your home network
