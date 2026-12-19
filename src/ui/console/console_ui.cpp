@@ -2576,6 +2576,7 @@ void ConsoleUI::settingsMenu() {
     const std::vector<std::string> resolution = { "Off", "2x", "3x", "4x" };
     const std::vector<std::string> antiAlias = { "DS-Style", "Multisample", "Off" };
     const std::vector<std::string> romIn = { "Off", "On", "Streaming" };
+    const std::vector<std::string> arm9Speed = { "Auto", "Full (Slower)" };
     const std::vector<std::string> dsiMode = { "Off", "On (Slower)" };
     const std::vector<std::string> language = { "System Language", "Japanese", "English", "French", "German",
         "Italian", "Spanish" };
@@ -2655,6 +2656,7 @@ void ConsoleUI::settingsMenu() {
             add("FPS Limiter", Settings::fpsLimiter, toggle);
             add("Sync to Display", Settings::syncToDisplay, toggle);
             add("Keep ROM in RAM", Settings::romInRam, romIn);
+            add("ARM9 Speed", Settings::arm9Speed, arm9Speed);
             break;
 
         case TAB_GRAPHICS:
@@ -4331,8 +4333,18 @@ void ConsoleUI::stopCore() {
 
 void ConsoleUI::runCore() {
     // Run the emulator, waiting for the display after each frame when syncing to it
+    // If the ARM9 Speed setting changed since the last time, apply it like a write to SCFG_CLK does
+    static int arm9Speed = Settings::arm9Speed;
+    if (arm9Speed != Settings::arm9Speed) {
+        arm9Speed = Settings::arm9Speed;
+        if (!core->gbaMode) {
+            core->memory.updateDsiTiming();
+            core->schedule(UPDATE_RUN, 0);
+        }
+    }
 #ifdef FRAME_LOG
-    FrameLog::emulatorStarted();
+    FrameLog::emulatorStarted(core->cartridgeNds.getRomCode(), (Settings::arm9Speed ? BIT(0) : 0) |
+        (core->memory.fastArm9() ? BIT(1) : 0));
 #endif
     bool resize = !core->gbaMode && core->gpu3DRenderer.getScale() != Settings::scale3D();
     while (running) {

@@ -187,6 +187,7 @@ public:
     void resetCycles();
 
     uint32_t getChipId() { return chipId; }
+    uint32_t getRomCode() { return romCode; }
     const uint8_t *getLogo() { return rom ? &rom[0xC0] : nullptr; } // The Nintendo logo in the header
     uint16_t readAuxSpiCnt(bool cpu) { return auxSpiCnt[cpu]; }
     uint8_t readAuxSpiData(bool cpu) { return auxSpiData[cpu]; }

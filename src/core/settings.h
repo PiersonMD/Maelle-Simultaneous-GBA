@@ -53,6 +53,7 @@ public:
     static int dsiMode;
     static int jit;
     static int fastTiming;
+    static int arm9Speed;
     static int hardware3D;
     static int fast2D;
     static int syncToDisplay;

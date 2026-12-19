@@ -30,11 +30,12 @@
 #include "../../core/file_lock.h"
 
 namespace FrameLog {
-    // An entry has a type, and for the emulator, when the frame finished, when its display wait ended, and its polygons;
-    // for the UI, the time, and the ID of the new frame it got or 0; for audio, the time, the samples repeated so far
-    // because the buffer ran dry, and how many samples the buffer had; for input, when keys were sent to the core with
-    // the frame it was on, when the game first read them, and after each swap, the swap and flip counts and the last
-    // flip's time
+    // An entry has a type, and for the emulator starting, the game code and the ARM9's speed (bit 0 set to full
+    // in the settings, bit 1 full either way); for its frames, when the frame finished, when its display wait
+    // ended, and its polygons; for the UI, the time, and the ID of the new frame it got or 0; for audio, the time, the
+    // samples repeated so far because the buffer ran dry, and how many samples the buffer had; for input, when keys were
+    // sent to the core with the frame it was on, when the game first read them, and after each swap, the swap and flip
+    // counts and the last flip's time
     enum { TYPE_START = 1, TYPE_EMULATOR = 2, TYPE_UI = 3, TYPE_AUDIO = 4, TYPE_PRODUCED = 5, TYPE_OUTPUT = 6,
         TYPE_MARK = 7, TYPE_WRITE = 8, TYPE_LOST = 9, TYPE_FINAL = 10, TYPE_PRESS = 11, TYPE_READ = 12,
         TYPE_SWAP = 13, TYPE_INPUT_COST = 14 };
@@ -144,8 +145,8 @@ namespace FrameLog {
     }
 #endif
 
-    void emulatorStarted() {
-        emulator.add({ TYPE_START, uint32_t(OSGetSystemTick()), 0, 0 });
+    void emulatorStarted(uint32_t title, uint32_t arm9Speed) {
+        emulator.add({ TYPE_START, uint32_t(OSGetSystemTick()), title, arm9Speed });
     }
 
     void emulatorFrame(uint32_t finished, uint32_t polygons) {

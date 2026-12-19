@@ -39,6 +39,7 @@ int Settings::screenFilter = 1;
 int Settings::dsiMode = 0;
 int Settings::jit = 1;
 int Settings::fastTiming = 1;
+int Settings::arm9Speed = 0;
 int Settings::hardware3D = 1;
 int Settings::fast2D = 1;
 int Settings::syncToDisplay = 1;
@@ -84,6 +85,7 @@ std::vector<Setting> Settings::settings = {
     Setting("dsiMode", &dsiMode, false, true),
     Setting("jit", &jit, false, true),
     Setting("fastTiming", &fastTiming, false, true),
+    Setting("arm9Speed", &arm9Speed, false, true),
     Setting("hardware3D", &hardware3D, false, true),
     Setting("fast2D", &fast2D, false, true),
     Setting("syncToDisplay", &syncToDisplay, false, true),

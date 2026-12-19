@@ -25,7 +25,7 @@
 #include <cstdint>
 
 namespace FrameLog {
-    void emulatorStarted();
+    void emulatorStarted(uint32_t title, uint32_t arm9Speed);
     void emulatorFrame(uint32_t finished, uint32_t polygons);
     void uiFrame(uint32_t frameId);
     void audioBuffer(uint32_t dry, uint32_t fill);

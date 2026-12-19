@@ -744,6 +744,7 @@ int main(int argc, char **argv) {
         std::string arg = argv[i];
         if (arg == "fast") fast = true;
         else if (arg == "dsi") dsi = true;
+        else if (arg == "fullarm9") Settings::arm9Speed = 1; // ARM9 Speed on Full
         else if (arg == "firmware") firmware = true;
         else if (arg == "live") setvbuf(stdout, nullptr, _IOLBF, 0); // Each line as it's printed, for game.sh's --live
         else if (arg == "window") window = true;

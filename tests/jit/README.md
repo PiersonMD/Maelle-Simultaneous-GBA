@@ -104,6 +104,7 @@ way is compared with the first. Options are:
   with the real clock, so compare the `C` and `S` lines of the files instead
 - `selftest` to have generated code check for events after every instruction, as the console's JIT self-test does; with
   `fast`, runs with generated code then have to match the interpreter's, as with exact timing
+- `fullarm9` to set ARM9 Speed to Full, as in the settings, instead of Auto.
 - `exact` to count the PowerPC instructions generated code runs one by one. The count is otherwise taken from the size of
   each piece of code entered, which is quick but misses how much of it ran, so it's only good for comparing like with like;
   this is many times slower
