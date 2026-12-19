@@ -1585,14 +1585,23 @@ bool ConsoleUI::editText(std::u16string &text, int maxLength, int language, bool
         nn::swkbd::AppearInputForm(appear);
 
         // Run the keyboard until a choice is made, then until it finishes hiding, giving up on that after 2 seconds
+        // Buttons already held here, like the A press that opened it, aren't new presses for it
         bool closing = false;
         int closingFrames = 0;
+        uint32_t lastHeld = getInputHeld();
         while (!closing || (nn::swkbd::GetStateInputForm() != nn::swkbd::State::Hidden && ++closingFrames < 120)) {
             // Pass it the controllers, with the GamePad's touch calibrated like the menus use it
             // Input is also scanned for the menus, so buttons still held from here aren't new presses there
             getInputPress();
             VPADStatus gamepad = vpad;
             gamepad.tpNormal = touch;
+            // The keyboard only listens to the controller it was opened for, the GamePad, so the buttons of the others
+            // are given to it as the GamePad's
+            uint32_t held = getInputHeld();
+            gamepad.hold = held;
+            gamepad.trigger = held & ~lastHeld;
+            gamepad.release = lastHeld & ~held;
+            lastHeld = held;
             nn::swkbd::ControllerInfo info;
             info.vpad = &gamepad;
             for (int i = 0; i < 4; i++)
