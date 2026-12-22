@@ -15,6 +15,9 @@ It's a Wii U-only fork of [NooDS](https://github.com/Hydr8gon/NooDS) by Hydr8gon
   and the right stick as a touch pointer
 - **DSi:** the DSi menu, DSi games and DSiWare, with the cameras, microphone and SD card
 - **Game Boy and GBA:** with rumble, cartridge clocks, solar sensors and motion controls
+- **GBA link cable:** up to three more GBA games in splitscreen on the TV, each played with a Wii Remote, Pro Controller
+  or Classic Controller and linked to the one on the GamePad, for trades, battles and 2-4 player link modes; the TV
+  plays each player's sound from their side of the screen
 - **Online play** through replacement services for Nintendo WFC
 - **Save states** with pictures, **cheats** for DS games, and settings for a single game
 - **Save sync** with a real DSi over your home network

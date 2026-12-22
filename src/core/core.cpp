@@ -215,6 +215,14 @@ Core::Core(std::string ndsRom, std::string gbaRom, int id, int ndsRomFd, int gba
     tasks[NDS_SPU_SAMPLE] = std::bind(&Spu::runSamples, &spu);
     tasks[GBA_SPU_SAMPLE] = std::bind(&Spu::runGbaSample, &spu);
     tasks[GBA_SERIAL_DONE] = std::bind(&GbaSerial::finishTransfer, &gbaSerial);
+    tasks[LINK_SYNC] = [this] {
+        // End this core's turn on a GBA link cable, leaving the run loop so the next player can run; once unplugged,
+        // the task stops coming back
+        if (!gbaSerial.linked()) return;
+        linkPaused = true;
+        running.store(false);
+        schedule(LINK_SYNC, gbaSerial.linkQuantum());
+    };
     tasks[TIMER9_OVERFLOW0] = std::bind(&Timers::overflow, &timers[0], 0);
     tasks[TIMER9_OVERFLOW1] = std::bind(&Timers::overflow, &timers[0], 1);
     tasks[TIMER9_OVERFLOW2] = std::bind(&Timers::overflow, &timers[0], 2);
@@ -600,6 +608,7 @@ void Core::resetCycles() {
     spi.resetCycles();
     dsiMic.resetCycles();
     dsiDsp.resetCycles();
+    gbaSerial.resetCycles(globalCycles);
     ipcSyncEnd = std::max(int32_t(ipcSyncEnd - globalCycles), 0);
     globalCycles -= globalCycles;
     schedule(RESET_CYCLES, 0x7FFFFFFF);
@@ -625,6 +634,7 @@ void Core::enterGbaMode() {
     schedule(GBA_SCANLINE240, 240 * 4);
     schedule(GBA_SCANLINE308, 308 * 4);
     schedule(GBA_SPU_SAMPLE, 512);
+    if (gbaSerial.linked()) schedule(LINK_SYNC, gbaSerial.linkQuantum());
 
     // Reset the system for GBA mode
     memory.updateMap7(0x00000000, 0xFFFFFFFF);

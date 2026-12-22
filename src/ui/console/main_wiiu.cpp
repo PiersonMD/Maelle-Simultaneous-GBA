@@ -60,9 +60,7 @@
 #include <whb/sdcard.h>
 #include <whb/gfx.h>
 #include <SDL2/SDL.h>
-#ifdef AUDIO_CAPTURE
 #include <sndcore2/device.h>
-#endif
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -1114,33 +1112,73 @@ void ConsoleUI::drawTexture(void *texture, float tx, float ty, float tw, float t
         s2, t1, s2, t2, s1, t2, s1, t1, // Counter-clockwise
     };
 
-    uploadQuad(posCoords, &texCoords[rotation * 8], vtxColors);
-    if (!(running && tw >= 240)) {
-        addFrameArea(frameCovered[0], 0, x1, y1, x2, y2);
-        addFrameArea(frameCovered[1], 1, x1a, y1a, x2a, y2a);
-    }
+    // With a link cable, the TV shows the other players' GBA screens, and player 1's first when it's set to be there,
+    // each all of its texture and without ghosting but player 1's; the GamePad keeps player 1's. One screen fills the
+    // layout's place, two go side by side across the TV, and three or four in a grid of two by two
+    bool linkScreen = ConsoleUI::linkCount && running && tw >= 240 && ConsoleUI::gbaMode;
+    static const float linkCoords[] = {
+        0, 0, 1, 0, 1, 1, 0, 1, // None
+        0, 1, 0, 0, 1, 0, 1, 1, // Clockwise
+        1, 0, 1, 1, 0, 1, 0, 0, // Counter-clockwise
+    };
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
     bool lapScreen = running && tw >= 240;
     if (lapScreen) gpuLap(HB_UI_GPU_REST_US);
 #endif
-
-    // Draw a texture on the TV, with high-res 3D over it if given
-    WHBGfxBeginRenderTV();
-    GX2RSetAttributeBuffer(&posBuffer, 0, posBuffer.elemSize, bufOffset * 2);
-    GX2RSetAttributeBuffer(&texBuffer, 1, texBuffer.elemSize, bufOffset);
-    GX2RSetAttributeBuffer(&colBuffer, 2, colBuffer.elemSize, bufOffset * 2);
     float sharp[20];
     bool sharpScreen = drawSharp && running && tw >= 240, grid = false;
-    if (sharpScreen) grid = sharpValues(sharp, (GX2Texture*)texture, tw, th, w, h, rotation, drawGrid);
-    if (drawDisplays & 1)
-        drawQuad((GX2Texture*)texture, filter, (GX2Texture*)drawLastScreen, sharpScreen ? sharp : nullptr, grid);
+
+    if (linkScreen) {
+        int panels = ConsoleUI::linkPanels();
+        for (int p = 0; p < panels; p++) {
+            int player = ConsoleUI::linkPanelPlayer(p);
+            bool mine = (player == 0);
+            GX2Texture *tex = mine ? (GX2Texture*)texture : (GX2Texture*)ConsoleUI::linkTextures[player - 1];
+            if (!tex) continue;
+            float px = x, py = y, pw = w, ph = h;
+            linkPanelRect(p, panels, px, py, pw, ph);
+            float panelPos[16] = {
+                px / (tvWidth / 2) - 1.0f, -(py / (tvHeight / 2) - 1.0f),
+                (px + pw) / (tvWidth / 2) - 1.0f, -(py / (tvHeight / 2) - 1.0f),
+                (px + pw) / (tvWidth / 2) - 1.0f, -((py + ph) / (tvHeight / 2) - 1.0f),
+                px / (tvWidth / 2) - 1.0f, -((py + ph) / (tvHeight / 2) - 1.0f),
+                x1a, y1a, x2a, y1a, x2a, y2a, x1a, y2a
+            };
+            uploadQuad(panelPos, mine ? &texCoords[rotation * 8] : &linkCoords[rotation * 8], vtxColors);
+            WHBGfxBeginRenderTV();
+            GX2RSetAttributeBuffer(&posBuffer, 0, posBuffer.elemSize, bufOffset * 2);
+            GX2RSetAttributeBuffer(&texBuffer, 1, texBuffer.elemSize, bufOffset);
+            GX2RSetAttributeBuffer(&colBuffer, 2, colBuffer.elemSize, bufOffset * 2);
+            if (sharpScreen)
+                grid = sharpValues(sharp, tex, mine ? tw : 240, mine ? th : 160, pw, ph, rotation, drawGrid);
+            if (drawDisplays & 1)
+                drawQuad(tex, filter, mine ? (GX2Texture*)drawLastScreen : nullptr, sharpScreen ? sharp : nullptr, grid);
+            nextQuad();
+        }
+    }
+    else {
+        uploadQuad(posCoords, &texCoords[rotation * 8], vtxColors);
+        if (!(running && tw >= 240)) {
+            addFrameArea(frameCovered[0], 0, x1, y1, x2, y2);
+            addFrameArea(frameCovered[1], 1, x1a, y1a, x2a, y2a);
+        }
+
+        // Draw a texture on the TV, with high-res 3D over it if given
+        WHBGfxBeginRenderTV();
+        GX2RSetAttributeBuffer(&posBuffer, 0, posBuffer.elemSize, bufOffset * 2);
+        GX2RSetAttributeBuffer(&texBuffer, 1, texBuffer.elemSize, bufOffset);
+        GX2RSetAttributeBuffer(&colBuffer, 2, colBuffer.elemSize, bufOffset * 2);
+        if (sharpScreen) grid = sharpValues(sharp, (GX2Texture*)texture, tw, th, w, h, rotation, drawGrid);
+        if (drawDisplays & 1)
+            drawQuad((GX2Texture*)texture, filter, (GX2Texture*)drawLastScreen, sharpScreen ? sharp : nullptr, grid);
+    }
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
     if (lapScreen) gpuLap(HB_UI_GPU_SCREENS_TV_US);
 #endif
 
     // Override the gamepad screen texture with the other screen in single screen mode
     GX2Texture *tempTexture = nullptr, *tempLast = (GX2Texture*)drawLastScreen;
-    if (running && tw >= 240 && !(ConsoleUI::gbaMode && ScreenLayout::gbaCrop) && ScreenLayout::arrangement() == 3) {
+    if (running && tw >= 240 && !ConsoleUI::gbaMode && ScreenLayout::arrangement() == 3) {
         bool bottom = !ScreenLayout::bottomFavoured();
         if (screensComposed) {
             tempTexture = (GX2Texture*)composed[bottom];
@@ -1159,9 +1197,17 @@ void ConsoleUI::drawTexture(void *texture, float tx, float ty, float tw, float t
     }
 
     // The game screens are turned on the gamepad by its own layout, which can differ from the TV's when only one display
-    // is rotated; their texture coordinates then go in the next quad's place
+    // is rotated; their texture coordinates then go in the next quad's place, as do player 1's after the linked
+    // players' quads, which have already moved on to it
+    // When another player has the GamePad, it shows that player's screen, all of its texture without ghosting like the
+    // others' on the TV
     int drcRotation = (running && tw >= 240) ? gpLayout.rotation : rotation;
-    if (drcRotation != rotation) {
+    GX2Texture *gpPlayer = (linkScreen && ConsoleUI::linkGp) ?
+        (GX2Texture*)ConsoleUI::linkTextures[ConsoleUI::linkGp - 1] : nullptr;
+    if (linkScreen) {
+        uploadQuad(posCoords, gpPlayer ? &linkCoords[drcRotation * 8] : &texCoords[drcRotation * 8], vtxColors);
+    }
+    else if (drcRotation != rotation) {
         nextQuad();
         uploadQuad(posCoords, &texCoords[drcRotation * 8], vtxColors);
     }
@@ -1174,9 +1220,11 @@ void ConsoleUI::drawTexture(void *texture, float tx, float ty, float tw, float t
     GX2RSetAttributeBuffer(&posBuffer, 0, posBuffer.elemSize, bufOffset * 2 + 8 * sizeof(float));
     GX2RSetAttributeBuffer(&texBuffer, 1, texBuffer.elemSize, bufOffset);
     GX2RSetAttributeBuffer(&colBuffer, 2, colBuffer.elemSize, bufOffset * 2);
-    GX2Texture *drcTexture = tempTexture ? tempTexture : (GX2Texture*)texture;
+    GX2Texture *drcTexture = gpPlayer ? gpPlayer : tempTexture ? tempTexture : (GX2Texture*)texture;
+    if (gpPlayer) tempLast = nullptr;
     if (sharpScreen)
-        grid = sharpValues(sharp, drcTexture, tw, th, (x2a - x1a) * 427, (y1a - y2a) * 240, drcRotation, drawGrid);
+        grid = sharpValues(sharp, drcTexture, gpPlayer ? 240 : tw, gpPlayer ? 160 : th, (x2a - x1a) * 427,
+            (y1a - y2a) * 240, drcRotation, drawGrid);
     if (drawDisplays & 2)
         drawQuad(drcTexture, filter, tempLast, sharpScreen ? sharp : nullptr, grid);
 #if defined(HEARTBEAT) && defined(GPU_TIMELINE)
@@ -1317,6 +1365,53 @@ uint32_t extToVpad(uint32_t hold, bool pro) {
     return result;
 }
 
+uint32_t wiimoteToVpad(const KPADStatus &status) {
+    // Convert a Wii Remote's buttons to GamePad buttons, so key binds apply to it too
+    // Alone it's held sideways like a GBA, with the d-pad on the left: 2 and 1 are A and B, A and B are R and L
+    // With a Nunchuk it's held upright: the stick also steers, A and B are A and B, Z and C are L and R, 1 and 2 are
+    // X and Y
+    uint32_t hold = status.hold, result = 0;
+    if (hold & WPAD_BUTTON_PLUS) result |= VPAD_BUTTON_PLUS;
+    if (hold & WPAD_BUTTON_MINUS) result |= VPAD_BUTTON_MINUS;
+    if (status.extensionType == WPAD_EXT_NUNCHUK || status.extensionType == WPAD_EXT_MPLUS_NUNCHUK) {
+        static const uint32_t buttons[][2] = {
+            { WPAD_BUTTON_A, VPAD_BUTTON_A }, { WPAD_BUTTON_B, VPAD_BUTTON_B },
+            { WPAD_BUTTON_1, VPAD_BUTTON_X }, { WPAD_BUTTON_2, VPAD_BUTTON_Y },
+            { WPAD_BUTTON_UP, VPAD_BUTTON_UP }, { WPAD_BUTTON_DOWN, VPAD_BUTTON_DOWN },
+            { WPAD_BUTTON_LEFT, VPAD_BUTTON_LEFT }, { WPAD_BUTTON_RIGHT, VPAD_BUTTON_RIGHT }
+        };
+        static const uint32_t nunchuk[][2] = {
+            { WPAD_NUNCHUK_BUTTON_Z, VPAD_BUTTON_L }, { WPAD_NUNCHUK_BUTTON_C, VPAD_BUTTON_R },
+            { WPAD_NUNCHUK_STICK_EMULATION_UP, VPAD_STICK_L_EMULATION_UP },
+            { WPAD_NUNCHUK_STICK_EMULATION_DOWN, VPAD_STICK_L_EMULATION_DOWN },
+            { WPAD_NUNCHUK_STICK_EMULATION_LEFT, VPAD_STICK_L_EMULATION_LEFT },
+            { WPAD_NUNCHUK_STICK_EMULATION_RIGHT, VPAD_STICK_L_EMULATION_RIGHT }
+        };
+        for (auto &b : buttons)
+            if (hold & b[0]) result |= b[1];
+        for (auto &b : nunchuk)
+            if (status.nunchuk.hold & b[0]) result |= b[1];
+        // Z and C can also show up with the remote's own buttons, depending on the system version
+        if (hold & WPAD_BUTTON_Z) result |= VPAD_BUTTON_L;
+        if (hold & WPAD_BUTTON_C) result |= VPAD_BUTTON_R;
+    }
+    else {
+        static const uint32_t buttons[][2] = {
+            { WPAD_BUTTON_2, VPAD_BUTTON_A }, { WPAD_BUTTON_1, VPAD_BUTTON_B },
+            { WPAD_BUTTON_A, VPAD_BUTTON_R }, { WPAD_BUTTON_B, VPAD_BUTTON_L },
+            { WPAD_BUTTON_UP, VPAD_BUTTON_LEFT }, { WPAD_BUTTON_DOWN, VPAD_BUTTON_RIGHT },
+            { WPAD_BUTTON_LEFT, VPAD_BUTTON_DOWN }, { WPAD_BUTTON_RIGHT, VPAD_BUTTON_UP }
+        };
+        for (auto &b : buttons)
+            if (hold & b[0]) result |= b[1];
+    }
+    return result;
+}
+
+// The channels of the other players' controllers while a link cable is connected, picked by the emulator thread's reads,
+// so the UI's keys for player 1's game leave them out too
+static std::atomic<int> linkChannels{0};
+
 // The controllers' last reads, made by the emulator thread just before each frame so games get presses sooner, or by the
 // UI when there's no new one; the UI takes each into its own copies, so both use the same samples
 struct Pads {
@@ -1324,6 +1419,7 @@ struct Pads {
     VPADReadError vpadError;
     VPADTouchData touch;
     uint32_t extHeld[4];
+    bool extConnected[4]; // Whether a Wii Remote, Pro Controller or Classic Controller is on the channel
     float extStick[4][2];
     KPADStatus kpad[4];
     bool kpadRead[4];
@@ -1351,8 +1447,19 @@ static void readPads() {
             if (error == KPAD_ERROR_INVALID_CONTROLLER) {
                 pads.extHeld[i] = 0;
                 pads.extStick[i][0] = pads.extStick[i][1] = 0;
+                pads.extConnected[i] = false;
             }
             continue;
+        }
+        // Every kind of Wii Remote counts as a controller, but not a Balance Board, drums or a guitar
+        switch (status.extensionType) {
+        case WPAD_EXT_CORE: case WPAD_EXT_NUNCHUK: case WPAD_EXT_CLASSIC: case WPAD_EXT_MPLUS:
+        case WPAD_EXT_MPLUS_NUNCHUK: case WPAD_EXT_MPLUS_CLASSIC: case WPAD_EXT_PRO_CONTROLLER:
+            pads.extConnected[i] = true;
+            break;
+        default:
+            pads.extConnected[i] = false;
+            break;
         }
         if (status.extensionType == WPAD_EXT_PRO_CONTROLLER) {
             pads.extHeld[i] = extToVpad(status.pro.hold, true);
@@ -1365,7 +1472,7 @@ static void readPads() {
             pads.extStick[i][1] = status.classic.rightStick.y;
         }
         else {
-            pads.extHeld[i] = 0;
+            pads.extHeld[i] = pads.extConnected[i] ? wiimoteToVpad(status) : 0;
             pads.extStick[i][0] = pads.extStick[i][1] = 0;
         }
 
@@ -1386,6 +1493,66 @@ uint32_t ConsoleUI::readInputEarly() {
     return held & 0x7FFFFFFF;
 }
 
+uint32_t ConsoleUI::readInputEarlyLinked(uint32_t *others) {
+    // Read the controllers for the emulator thread with a link cable, returning player 1's keys held and giving the
+    // other players' in others: player 1 keeps the GamePad, and players 2 to 4 have the Wii Remotes, Pro Controllers
+    // and Classic Controllers on channels 1 to 3, so each keeps its player when another comes or goes; a player whose
+    // controller is gone holds nothing, and controllers past the last player's channel stay player 1's
+    std::lock_guard<std::mutex> guard(padsMutex);
+    readPads();
+    padsFresh = true;
+    uint32_t held = pads.vpad.hold;
+    int mask = 0;
+    for (int i = 0; i < LINK_OTHERS; i++)
+        others[i] = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i >= linkCount) {
+            held |= pads.extHeld[i];
+        }
+        else if (pads.extConnected[i]) {
+            others[i] = pads.extHeld[i] & 0x7FFFFFFF;
+            mask |= BIT(i);
+        }
+    }
+
+    // When another player has the GamePad, the GamePad's keys go to that player's game and its controller to player 1's
+    if (linkGp) std::swap(held, others[linkGp - 1]);
+    linkChannels.store(mask);
+    return held & 0x7FFFFFFF;
+}
+
+static void updateLinkPads() {
+    // Light each controller's player LED for the player it is while linked, 2 to 4 for channels 1 to 3, or 1 for the
+    // GamePad player's channel when another player has the GamePad, and the GamePad player's for any after the last
+    // player's, which go with the GamePad, or for its channel otherwise; the system lights its own when one connects,
+    // so this waits half a second after, and tries again next frame if the controller was busy
+    static uint8_t lit[4];
+    static int connectedFrames[4];
+    static int lastPlayers = 0;
+    int pads = ConsoleUI::linkPads, count = ConsoleUI::linkCount;
+    for (int i = 0; i < 4; i++) {
+        if (!(pads & BIT(i))) {
+            lit[i] = 0;
+            connectedFrames[i] = 0;
+            continue;
+        }
+        if (connectedFrames[i] < 30) {
+            connectedFrames[i]++;
+            continue;
+        }
+        int gp = ConsoleUI::linkGp, player = (i + 1 == gp) ? 0 : i + 1;
+        uint8_t want = count ? ((i < count) ? (WPAD_LED_ONE << player) : (WPAD_LED_ONE << gp)) : (WPAD_LED_ONE << i);
+        if (lit[i] != want && WPADControlLed((WPADChan)i, (WPADLed)want, nullptr) == WPAD_ERROR_NONE)
+            lit[i] = want;
+    }
+
+    // Show the players' labels on the TV again when a player's controller comes or goes
+    int players = count ? (pads & (BIT(count) - 1)) : 0;
+    if (count && players != lastPlayers)
+        ConsoleUI::linkLabelsEnd = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    lastPlayers = players;
+}
+
 void scanInput() {
     // Scan for input once per frame
     if (scanned) return;
@@ -1403,7 +1570,12 @@ void scanInput() {
         memcpy(extStick, pads.extStick, sizeof(extStick));
         memcpy(kpad, pads.kpad, sizeof(kpad));
         memcpy(kpadRead, pads.kpadRead, sizeof(kpadRead));
+        int connected = 0;
+        for (int i = 0; i < 4; i++)
+            connected |= pads.extConnected[i] ? BIT(i) : 0;
+        ConsoleUI::linkPads = connected;
     }
+    updateLinkPads();
 #ifdef DRC_DEBUG
     lastVpadError = vpadError;
 #endif
@@ -1449,10 +1621,13 @@ void scanInput() {
 
 uint32_t ConsoleUI::getInputHeld() {
     // Return a mask of mappable keys from the GamePad and any other controllers
+    // While linked games are playing, the other players' controllers are left out, since their keys go to their own
+    // games, except HOME, so any player can open the pause menu
     scanInput();
+    int others = (linkCount && running) ? linkChannels.load() : 0;
     uint32_t held = vpad.hold;
     for (int i = 0; i < 4; i++)
-        held |= extHeld[i];
+        held |= (others & BIT(i)) ? (extHeld[i] & VPAD_BUTTON_HOME) : extHeld[i];
     return held & 0x7FFFFFFF;
 }
 
@@ -1810,13 +1985,167 @@ void updateCamera() {
         CAMSubmitTargetSurface(camHandle, &camSurfaces[i]);
 }
 
-#ifdef AUDIO_CAPTURE
 // What the mixer hands each of its callbacks: a pointer for every channel of every device, and how much is there
 struct FinalMix {
     int32_t **data;
     uint16_t channels, samples, devices, channelsOut;
 };
 
+// Player 1's sound, copied as it goes out, and the GamePad player's, as the GamePad plays it when another player has
+// it, for the TV's mix while their screens are on the TV
+static SampleRing p1Ring, gamepadRing;
+static std::atomic<bool> p1RingWanted{false}, gamepadRingWanted{false};
+static const int MIX_SAMPLES = 512;
+
+static uint32_t mixStep(int rate, int count) {
+    // How far through samples made at a rate the mixer steps for each of its own, which come count every 3 ms
+    return uint32_t((uint64_t(rate) << 16) * 3 / (uint64_t(count) * 1000));
+}
+
+static int32_t softLimit(int32_t x) {
+    // Leave quieter samples as they are and bend louder ones smoothly towards full scale, so the players' sound added
+    // together never clips harshly
+    const int32_t knee = 20000, room = 32767 - knee;
+    int32_t a = (x < 0) ? -x : x;
+    if (a > knee) a = knee + int32_t(int64_t(a - knee) * room / (a - knee + room));
+    return (x < 0) ? -a : a;
+}
+
+struct MixBusy {
+    // Mark the link sound as being read, so the UI waits before changing it
+    MixBusy() { ConsoleUI::linkSoundBusy.fetch_add(1); }
+    ~MixBusy() { ConsoleUI::linkSoundBusy.fetch_sub(1); }
+};
+
+static bool linkMixing(FinalMix *m) {
+    // Whether the link sound can be mixed now
+    return ConsoleUI::linkSoundOpen.load() && ConsoleUI::running && ConsoleUI::gbaMode && m->channels >= 2 &&
+        m->samples <= MIX_SAMPLES;
+}
+
+static void wantRing(SampleRing &ring, std::atomic<bool> &wanted, bool want) {
+    // Start or stop copying sound into a ring, empty when it starts
+    if (wanted.load(std::memory_order_relaxed) == want) return;
+    if (want) ring.reset();
+    wanted.store(want, std::memory_order_release);
+}
+
+static void mixLinkGamepad(FinalMix *m) {
+    // When another player has the GamePad, replace what it plays with that player's sound, and copy it for the TV
+    MixBusy busy;
+    int gp = ConsoleUI::linkGp;
+    if (!gp || !linkMixing(m)) return;
+    int count = m->samples, rate = ConsoleUI::linkRingRate[gp - 1];
+    static int16_t left[MIX_SAMPLES], right[MIX_SAMPLES];
+    ConsoleUI::linkRings[gp - 1].read(left, right, count, mixStep(rate, count), rate / 16);
+    bool copy = gamepadRingWanted.load(std::memory_order_acquire);
+    for (int i = 0; i < count; i++) {
+        m->data[0][i] = left[i];
+        m->data[1][i] = right[i];
+        if (copy) gamepadRing.push((uint32_t(uint16_t(right[i])) << 16) | uint16_t(left[i]));
+    }
+    for (int c = 2; c < m->channels; c++)
+        for (int i = 0; i < count; i++)
+            m->data[c][i] = 0;
+}
+
+static void mixLinkTv(FinalMix *m) {
+    // While linked, replace what the TV plays with the sound of each player it shows, or the GamePad player's alone if
+    // the TV is set to that and it isn't player 1, whose sound already goes to both: one alone plays as it is, and two
+    // or more each from the side of the TV their screen is on, each made mono first so its side is clear, turned down
+    // together so they don't add up too loud, the quieter ones a little more so the loudest stands out, and limited
+    MixBusy busy;
+    int gp = ConsoleUI::linkGp;
+    bool mixing = linkMixing(m) && (ConsoleUI::linkSound || gp);
+    int players[4], panels = 0;
+    if (mixing && ConsoleUI::linkSound) {
+        panels = ConsoleUI::linkPanels();
+        for (int p = 0; p < panels; p++)
+            players[p] = ConsoleUI::linkPanelPlayer(p);
+    }
+    else if (mixing) {
+        players[panels++] = gp;
+    }
+    bool wantP1 = false, wantGamepad = false;
+    for (int p = 0; p < panels; p++) {
+        wantP1 |= (players[p] == 0);
+        wantGamepad |= (players[p] != 0 && players[p] == gp);
+    }
+    wantRing(p1Ring, p1RingWanted, wantP1);
+    wantRing(gamepadRing, gamepadRingWanted, wantGamepad);
+    if (!mixing) return;
+
+    // Player 1's game makes 32768 samples a second, the others that or half, and the GamePad's copy comes at the
+    // mixer's own rate; each ring is kept a little full, so its writer can be late without it running dry
+    int count = m->samples;
+    static int16_t left[MIX_SAMPLES], right[MIX_SAMPLES];
+    static int32_t outL[MIX_SAMPLES], outR[MIX_SAMPLES];
+    for (int i = 0; i < count; i++)
+        outL[i] = outR[i] = 0;
+
+    // Sides in 1/32768ths, mostly on a screen's own side with a little on the other, and together as loud as one in the
+    // middle; with more players, each is turned down by the square root of how many there are
+    static const int32_t sides[3][2] = { { 45770, 7248 }, { 32768, 32768 }, { 7248, 45770 } };
+    static const int32_t together[5] = { 32768, 32768, 23170, 18919, 16384 };
+
+    // How loud each player has been lately, rising quickly and falling over about a tenth of a second, and the gain
+    // each is moving towards: 70% for silence up to all of it for the loudest, changed a little every 3 ms so it isn't
+    // heard stepping
+    static int32_t level[4], gain[4] = { 32768, 32768, 32768, 32768 };
+    static int16_t mono[4][MIX_SAMPLES];
+    int32_t loudest = 1;
+    for (int p = 0; p < panels; p++) {
+        int player = players[p];
+        if (player == 0) {
+            p1Ring.read(left, right, count, mixStep(32768, count), 1024);
+        }
+        else if (player == gp) {
+            gamepadRing.read(left, right, count, 65536, count * 3);
+        }
+        else {
+            int rate = ConsoleUI::linkRingRate[player - 1];
+            ConsoleUI::linkRings[player - 1].read(left, right, count, mixStep(rate, count), rate / 16);
+        }
+        if (panels == 1) {
+            for (int i = 0; i < count; i++) {
+                outL[i] += left[i];
+                outR[i] += right[i];
+            }
+            continue;
+        }
+        int32_t sum = 0;
+        for (int i = 0; i < count; i++) {
+            int32_t v = (int32_t(left[i]) + right[i]) >> 1;
+            mono[p][i] = v;
+            sum += (v < 0) ? -v : v;
+        }
+        int32_t now = sum / count;
+        level[p] += (now > level[p]) ? (now - level[p]) / 2 : (now - level[p]) / 32;
+        loudest = std::max(loudest, level[p]);
+    }
+    if (panels > 1) {
+        for (int p = 0; p < panels; p++) {
+            int32_t target = 22938 + int32_t(int64_t(9830) * std::min(level[p], loudest) / loudest);
+            gain[p] += (target - gain[p]) / 8;
+            const int32_t *side = sides[ConsoleUI::linkPanelSide(p, panels) + 1];
+            int32_t g = (together[panels] * gain[p]) >> 15;
+            int32_t gainL = (side[0] * g) >> 15, gainR = (side[1] * g) >> 15;
+            for (int i = 0; i < count; i++) {
+                outL[i] += (mono[p][i] * gainL) >> 15;
+                outR[i] += (mono[p][i] * gainR) >> 15;
+            }
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        m->data[0][i] = softLimit(outL[i]);
+        m->data[1][i] = softLimit(outR[i]);
+    }
+    for (int c = 2; c < m->channels; c++)
+        for (int i = 0; i < count; i++)
+            m->data[c][i] = 0;
+}
+
+#ifdef AUDIO_CAPTURE
 void captureTvMix(void *mix) {
     // Keep the TV's left and right as they're about to be played
     FinalMix *m = (FinalMix*)mix;
@@ -1830,11 +2159,30 @@ void captureDrcMix(void *mix) {
 }
 #endif
 
+static void finalTvMix(void *mix) {
+    // Mix the linked players' sound into what the TV is about to play
+    mixLinkTv((FinalMix*)mix);
+#ifdef AUDIO_CAPTURE
+    captureTvMix(mix);
+#endif
+}
+
+static void finalDrcMix(void *mix) {
+    // The same for the GamePad
+    mixLinkGamepad((FinalMix*)mix);
+#ifdef AUDIO_CAPTURE
+    captureDrcMix(mix);
+#endif
+}
+
 void outputAudio(void *, uint8_t *buffer, int length) {
     // Refill the audio buffer as a callback
     uint32_t *samples = (uint32_t*)buffer;
     int count = length / sizeof(uint32_t);
     ConsoleUI::fillAudioBuffer(samples, count, 32768);
+    if (p1RingWanted.load(std::memory_order_acquire))
+        for (int i = 0; i < count; i++)
+            p1Ring.push(samples[i]);
 
     // The core's samples have the right channel in their high half, which comes first in memory here, and the left
     // channel is what has to come first
@@ -2035,10 +2383,8 @@ int runUi(int, void *) {
     AudioSettings.userdata = nullptr;
     SDL_AudioDeviceID id = SDL_OpenAudioDevice(nullptr, 0, &AudioSettings, &ObtainedSettings, 0);
     SDL_PauseAudioDevice(id, 0);
-#ifdef AUDIO_CAPTURE
-    AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_TV, captureTvMix);
-    AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_DRC, captureDrcMix);
-#endif
+    AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_TV, finalTvMix);
+    AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_DRC, finalDrcMix);
 
     // Initialize the UI
     std::string base = WHBGetSdCardMountPath();
@@ -2065,6 +2411,8 @@ int runUi(int, void *) {
     ConsoleUI::closeCore();
 
     // Close the audio, end the threads that report display refreshes and watch for hangs, and close the controllers
+    AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_TV, nullptr);
+    AXRegisterDeviceFinalMixCallback(AX_DEVICE_TYPE_DRC, nullptr);
     SDL_CloseAudioDevice(id);
     SDL_Quit();
     appClosing = true;

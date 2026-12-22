@@ -23,6 +23,7 @@
 #include <cstring>
 
 #include "../core.h"
+#include "sample_ring.h"
 #include "../emu_profile.h"
 #ifdef AUDIO_CAPTURE
 #include "../../ui/console/frame_log.h"
@@ -277,8 +278,17 @@ uint32_t *Spu::getSamples(int count) {
 }
 
 void Spu::runGbaSample() {
-    // Push a dummy sample if disabled and schedule the next one
-    core->schedule(GBA_SPU_SAMPLE, 512);
+    // Skip sound nobody hears, checking only now and then in case it's unmuted
+    if (muted) {
+        core->schedule(GBA_SPU_SAMPLE, 512 * 64);
+        return;
+    }
+
+    // Push a dummy sample if disabled and schedule the next one; at half the rate, each sample moves everything on by
+    // two, and the frame sequencer's steps, all on even counts, stay on time
+    int steps = halfRate ? 2 : 1;
+    if (halfRate) gbaFrameSequencer &= ~1;
+    core->schedule(GBA_SPU_SAMPLE, 512 * steps);
     if (!Settings::emulateAudio) return pushSample(0, 0);
 
     // Generate an audio sample
@@ -313,7 +323,7 @@ void Spu::runGbaSample() {
             }
 
             // Decrement and reload the sound timer
-            gbaSoundTimers[i] -= 4;
+            gbaSoundTimers[i] -= 4 * steps;
             while ((gbaSoundTimers[i]) <= 0)
                 gbaSoundTimers[i] += 2048 - (gbaSoundCntX[i] & 0x07FF);
 
@@ -364,7 +374,7 @@ void Spu::runGbaSample() {
         if ((gbaMainSoundCntX & BIT(2)) && (gbaSoundCntL[1] & BIT(7))) {
             // Decrement and reload the sound timer
             // Each reload increases the current wave digit
-            gbaSoundTimers[2] -= 64;
+            gbaSoundTimers[2] -= 64 * steps;
             while ((gbaSoundTimers[2]) <= 0) {
                 gbaSoundTimers[2] += (2048 - (gbaSoundCntX[2] & 0x07FF));
                 gbaWaveDigit = (gbaWaveDigit + 1) % 64;
@@ -410,7 +420,7 @@ void Spu::runGbaSample() {
             // Decrement and reload the sound timer
             // Each reload advances the random generator, at 524288 Hz / r / 2^(s+1) with r = 0 as 0.5 (GBATEK): the
             // timer counts 4.19 MHz cycles, 128 to a 32768 Hz sample, and reloads with r * 16 (8 for 0) shifted by s
-            gbaSoundTimers[3] -= 128;
+            gbaSoundTimers[3] -= 128 * steps;
             while ((gbaSoundTimers[3]) <= 0) {
                 int divisor = (gbaSoundCntX[3] & 0x0007) * 16;
                 if (divisor == 0) divisor = 8;
@@ -491,7 +501,7 @@ void Spu::runGbaSample() {
         // Increment the frame sequencer
         // The frame sequencer runs at 512Hz, and has 8 steps before repeating
         // Audio is generated at 32768Hz, so every multiple of 64 is a new step
-        gbaFrameSequencer = (gbaFrameSequencer + 1) % 512;
+        gbaFrameSequencer = (gbaFrameSequencer + steps) % 512;
     }
 
     // Apply sound bias and clipping, and expand samples to signed 16-bit
@@ -899,6 +909,9 @@ void Spu::pushSample(int16_t sampleLeft, int16_t sampleRight) {
 #ifdef AUDIO_CAPTURE
     FrameLog::audioProduced((sampleRight << 16) | (sampleLeft & 0xFFFF));
 #endif
+    // A linked game's samples go to the frontend's mix instead
+    if (linkRing) return linkRing->push((sampleRight << 16) | (sampleLeft & 0xFFFF));
+
     // When syncing to the display, add the samples to the ring buffer, dropping them if it's full
     if (Settings::syncToDisplay && Settings::fpsLimiter) {
         uint32_t head = ringHead.load(std::memory_order_relaxed), tail = ringTail.load(std::memory_order_acquire);

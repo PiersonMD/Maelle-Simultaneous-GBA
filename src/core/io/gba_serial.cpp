@@ -25,12 +25,19 @@
 // bits at 64 (256KHz) or 8 (2MHz) cycles each, having shifted in ones from SI; one on the external clock never
 // finishes. A Multi-Player start sets busy for good with no partner. A UART byte written is "sent" for as long as its
 // bits take at the baud rate. JOY Bus has nobody to talk to: JOY_RECV and JOY_TRANS read 0
+//
+// With a link cable plugged in (gba_link.cpp), Multi-Player and Normal transfers go to the other players instead: the
+// parent's start and the internal clock's start wait for the end of the cable's turn, which hands them out, and they
+// finish with the data received. Multi-Player reads SI low on the parent and high on children, SD high once every GBA
+// is in Multi-Player mode, and each player's ID from the start; children's start bit is read-only, busy while a
+// transfer runs. In Normal mode, SI is the partner's SO, which idles at its SIOCNT bit 3
 
 void GbaSerial::reset() {
     sioCnt = rCnt = data8 = joyCnt = joyStat = 0;
     for (int i = 0; i < 4; i++) data[i] = 0;
     joyRecv = joyTrans = 0;
     active = multiActive = uartSending = false;
+    linkStart = linkIncoming = false;
 }
 
 void GbaSerial::saveState(FILE *file) {
@@ -64,7 +71,7 @@ void GbaSerial::loadState(FILE *file, uint32_t version) {
     fread(&uartSending, sizeof(uartSending), 1, file);
 }
 
-GbaSerial::Mode GbaSerial::mode() {
+GbaSerial::Mode GbaSerial::mode() const {
     if (rCnt & BIT(15)) return (rCnt & BIT(14)) ? JOYBUS : GENERAL;
     switch ((sioCnt >> 12) & 3) {
         case 0: return NORMAL8;
@@ -78,8 +85,9 @@ uint8_t GbaSerial::pins() {
     // The levels of SC, SD, SI and SO (bits 0-3)
     switch (mode()) {
         case NORMAL8: case NORMAL32:
-            // SC is the clock, high when idle; SD reads low; SO is the level SIOCNT bit 3 sets while idle
-            return 0x5 | ((!active && (sioCnt & BIT(3))) ? 0x8 : 0);
+            // SC is the clock, high when idle; SD reads low; SO is the level SIOCNT bit 3 sets while idle; SI is the
+            // partner's SO through a cable, and high with nothing connected
+            return 0x1 | ((!link || partnerSo()) ? 0x4 : 0) | ((!active && (sioCnt & BIT(3))) ? 0x8 : 0);
         case UART:
             // SD is RTS, low while receiving is enabled
             return (sioCnt & BIT(11)) ? 0xD : 0xF;
@@ -96,6 +104,20 @@ uint8_t GbaSerial::pins() {
     }
 }
 
+bool GbaSerial::linkDrawsInline() const {
+    return link && link->count() > 2;
+}
+
+uint32_t GbaSerial::linkQuantum() const {
+    return link->quantum();
+}
+
+bool GbaSerial::partnerSo() {
+    // The level the cable's other GBA drives SO to: SIOCNT bit 3 while it's idle in Normal mode, the data, taken as
+    // high, while it's transferring, and high in other modes or with nobody there, as the cable last saw it
+    return link->partnerSo(linkId);
+}
+
 uint16_t GbaSerial::readSioCnt() {
     // Each mode's read-only bits come from the pins and the port's state
     uint16_t si = (pins() & 0x4) ? BIT(2) : 0;
@@ -103,6 +125,12 @@ uint16_t GbaSerial::readSioCnt() {
         case NORMAL8: case NORMAL32:
             return (sioCnt & 0x7F0B) | si | (active ? BIT(7) : 0);
         case MULTI:
+            if (link) {
+                // SI low on the parent and high on children, SD high once everyone is in this mode, the player's ID
+                // and no error
+                return (sioCnt & 0x7F03) | (linkId ? BIT(2) : 0) | (link->allMulti(linkId) ? BIT(3) : 0) |
+                    (linkId << 4) | (multiActive ? BIT(7) : 0);
+            }
             // A child (SI high), SD as the pin reads, no ID and no error
             return (sioCnt & 0x7F03) | si | ((pins() & 0x2) ? BIT(3) : 0) | (multiActive ? BIT(7) : 0);
         case UART:
@@ -158,6 +186,18 @@ void GbaSerial::writeSioCnt(uint16_t mask, uint16_t value) {
     sioCnt = (sioCnt & ~mask) | (value & mask & 0x7FFF);
     Mode m = mode();
     bool start = sioCnt & BIT(7);
+    if (m == MULTI && link) {
+        // Through a cable, the parent's start begins a transfer at the end of the turn, which every SIOMULTI reads
+        // FFFFh until it finishes; it stays busy until then whatever is written, and children can't start one
+        active = false;
+        if (linkId == 0 && start && !multiActive) {
+            multiActive = true;
+            for (int i = 0; i < 4; i++) data[i] = 0xFFFF;
+            linkStart = true;
+            linkStartCycles = core->globalCycles;
+        }
+        return;
+    }
     if (m == MULTI) {
         active = false;
         multiActive = start;
@@ -174,14 +214,49 @@ void GbaSerial::writeSioCnt(uint16_t mask, uint16_t value) {
     }
     if (start && !wasActive) {
         active = true;
-        if (sioCnt & BIT(0)) {
+        if ((sioCnt & BIT(0)) && link) {
+            // Through a cable, the internal clock's transfer starts at the end of the turn
+            linkStart = true;
+            linkStartCycles = core->globalCycles;
+        }
+        else if (sioCnt & BIT(0)) {
             uint32_t bits = (m == NORMAL32) ? 32 : 8, perBit = (sioCnt & BIT(1)) ? 8 : 64;
             core->schedule(GBA_SERIAL_DONE, bits * perBit);
         }
     }
     else if (!start) {
         active = false;
+        linkStart = false;
     }
+}
+
+bool GbaSerial::finishLinked(Mode m) {
+    // Finish a transfer the cable handed out, with the data received, unless the mode changed or the transfer was
+    // stopped meanwhile; returns false if there wasn't one
+    if (!linkIncoming) return false;
+    linkIncoming = false;
+    if (m == MULTI) {
+        if (!multiActive) return true;
+        for (int i = 0; i < 4; i++) data[i] = linkData[i];
+        multiActive = false;
+    }
+    else if ((m == NORMAL8 || m == NORMAL32) && active) {
+        if (m == NORMAL32) {
+            data[0] = linkData[0];
+            data[1] = linkData[1];
+        }
+        else {
+            data8 = (data8 & 0xFF00) | (linkData[0] & 0xFF);
+        }
+        active = false;
+    }
+    else {
+        return true;
+    }
+    sioCnt &= ~BIT(7);
+    if (sioCnt & BIT(14))
+        core->interpreter[1].sendInterrupt(7);
+    return true;
 }
 
 void GbaSerial::finishTransfer() {
@@ -192,6 +267,7 @@ void GbaSerial::finishTransfer() {
         uartSending = false;
         return;
     }
+    if (finishLinked(m)) return;
     if (!active || !(sioCnt & BIT(0)) || (m != NORMAL8 && m != NORMAL32)) return;
     if (m == NORMAL32) {
         data[0] = data[1] = 0xFFFF;

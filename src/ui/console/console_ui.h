@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@
 #include "../screen_layout.h"
 #include "../../core/core.h"
 #include "../../core/defines.h"
+#include "../../core/io/sample_ring.h"
 
 enum MenuInputs {
     INPUT_A,
@@ -107,6 +109,47 @@ class ConsoleUI {
 public:
     static Core *core;
     static bool running;
+    // The other players' cores while a GBA link cable is connected, players 2 to 4, which the TV shows while player 1's
+    // is on the GamePad, and on the TV too if linkP1Tv is set
+    static constexpr int LINK_OTHERS = 3;
+    static Core *linkCores[LINK_OTHERS];
+    static int linkCount; // How many other players are connected, or 0 when not linked
+    static void *linkTextures[LINK_OTHERS]; // Their last frames, drawn on the TV
+    static int linkP1Tv; // Whether the GamePad player's screen is also on the TV, with the others'
+    static int linkGamepadPlayer; // The player the GamePad is set to have, 0 for player 1, if there are that many
+    static int linkGp; // The player that has the GamePad: its screen, keys and sound; the others have controllers
+    static int linkHalfFrames; // Whether three or four players' screens other than player 1's draw every other frame
+    static int linkSound; // Whether the TV plays the sound of the players it shows, instead of player 1's
+    static int linkHalfSound; // Whether three or four players' sound other than the GamePad's is made at half the rate
+    static int linkRingRate[LINK_OTHERS]; // The rate each other player's sound is made at, for the mixes
+    static std::string linkLastGames[LINK_OTHERS]; // The other players' games last linked, for reconnecting
+    static void applyLinkFrames();
+    static void applyLinkSound();
+
+    // The other players' sound, taken from their games for the TV's mix, which runs in the console's audio callback
+    // and can't wait on a lock: it marks itself busy while mixing, and only mixes while the UI has the rings open, so
+    // the UI closes them and waits for it to finish before changing them
+    static SampleRing linkRings[LINK_OTHERS];
+    static std::atomic<bool> linkSoundOpen;
+    static std::atomic<int> linkSoundBusy;
+    static void closeLinkSound();
+
+    // The channels with a controller on them, which give players 2 to 4 their keys while linked, and until when the
+    // players' labels show on the TV
+    static int linkPads;
+    static std::chrono::steady_clock::time_point linkLabelsEnd;
+
+    // Where screen panel of panels goes on the TV while linked, given where one alone would go, and which side of the
+    // TV it's on: -1 for the left, 0 for the middle and 1 for the right
+    static void linkPanelRect(int panel, int panels, float &x, float &y, float &w, float &h);
+    static int linkPanelSide(int panel, int panels);
+
+    // How many screens the TV shows while linked, whose each is (0 for player 1), and the controller channel a player
+    // has, or -1 for the GamePad's
+    static int linkPanels();
+    static int linkPanelPlayer(int panel);
+    static int linkPlayerChannel(int player);
+    static void applyLinkGamepad();
     alignas(4096) static uint32_t framebuffer[256 * 192 * 8];
     static ScreenLayout layout;
     static ScreenLayout *gamepadLayout; // The gamepad's layout, for laying it out before the game starts
@@ -329,6 +372,19 @@ private:
 
     static bool createCore();
     static void runCore();
+
+    // The GBA link cable between the game and the other players', with the keys each one's controller holds in its game
+    static GbaLink gbaLink;
+    static uint32_t linkFrames[LINK_OTHERS][240 * 160];
+    static uint32_t linkGameKeys[LINK_OTHERS];
+    static std::atomic<uint32_t> linkKeysBlocked[LINK_OTHERS];
+    static bool connectLink(bool reconnect = false);
+    static int lastLinkCount();
+    static void disconnectLink();
+    static std::string pickLinkRom(int player);
+    static uint32_t readInputEarlyLinked(uint32_t *others);
+    static void updateLinkFrame();
+    static void drawLinkLabels();
 
     // When syncing to the display, the emulator runs one frame for each display refresh, which the platform reports
     static std::mutex displayMutex;

@@ -30,11 +30,24 @@
 #include "../defines.h"
 
 class Core;
+class SampleRing;
 
 class Spu {
 public:
     Spu(Core *core);
     ~Spu();
+
+    // Set for a GBA game on a link cable whose sound isn't played, so its samples aren't made; the Direct Sound FIFOs
+    // still run on their timers, so the game's DMA is unchanged
+    bool muted = false;
+
+    // Set for a GBA game on a link cable whose sound is mixed by the frontend, which then takes the samples from here
+    SampleRing *linkRing = nullptr;
+
+    // Set to make a GBA game's samples at half the rate, 16384 a second, for a linked game whose sound is mixed in with
+    // others, which saves half the time it takes; its channels step twice as far for each, so they sound the same but
+    // for the highest frequencies
+    bool halfRate = false;
 
     void saveState(FILE *file);
     void loadState(FILE *file, uint32_t version);

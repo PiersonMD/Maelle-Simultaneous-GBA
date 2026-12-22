@@ -584,7 +584,7 @@ void Gpu::gbaScanline308() {
         frameNumber++;
 
         // Update the frame count to skip frames when non-zero
-        if (frames++ >= Settings::frameskip)
+        if (frames++ >= std::max(Settings::frameskip, minFrameskip))
             frames = 0;
 
         // Stop execution here in case the frontend needs to do things
@@ -601,8 +601,10 @@ void Gpu::gbaScanline308() {
         vCount = 0;
         core->gpu2D[0].reloadRegisters();
 
-        // Start the 2D thread if enabled
-        if (Settings::threads2D() && frames == 0 && !thread) {
+        // Start the 2D thread if enabled; with three or four GBAs on a link cable, each draws its own scanlines instead,
+        // on the CPU core running it, since a thread for each of them leaves too many on the other cores, every one
+        // trading scanlines with its emulator
+        if (Settings::threads2D() && frames == 0 && !thread && !core->gbaSerial.linkDrawsInline()) {
             running.store(true);
             thread = new WorkerThread(&Gpu::drawGbaThreaded, this);
         }

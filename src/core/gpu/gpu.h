@@ -68,6 +68,7 @@ public:
     uint32_t frameNumber = 0; // Frames finished, counting ones that weren't queued, to number frames
     uint32_t lastFrameId = 0; // The number of the frame getFrame last gave
     bool acceptsTiled3D = false; // Only the GX2 frontend consumes tiled frames
+    int minFrameskip = 0; // Frames skipped after each drawn GBA frame at least, like for the other players on a link cable
     bool lastHiResTiled = false;
     bool lastHiResOnGpu = false; // The last high-res frame is ready for texture sampling without a CPU flush
     bool frontendGhosting = false; // Whether the caller averages frames itself for ghosting, so getFrame doesn't

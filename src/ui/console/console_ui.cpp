@@ -23,6 +23,7 @@
 #include <functional>
 #include <cstring>
 #include <new>
+#include <strings.h>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -101,6 +102,26 @@ bool ConsoleUI::touchMode;
 
 Core *ConsoleUI::core;
 bool ConsoleUI::running;
+Core *ConsoleUI::linkCores[LINK_OTHERS];
+int ConsoleUI::linkCount;
+void *ConsoleUI::linkTextures[LINK_OTHERS];
+int ConsoleUI::linkP1Tv = 0;
+int ConsoleUI::linkGamepadPlayer = 0;
+int ConsoleUI::linkGp = 0;
+int ConsoleUI::linkHalfFrames = 0;
+int ConsoleUI::linkSound = 1;
+int ConsoleUI::linkHalfSound = 1;
+int ConsoleUI::linkRingRate[LINK_OTHERS] = { 32768, 32768, 32768 };
+std::string ConsoleUI::linkLastGames[LINK_OTHERS];
+SampleRing ConsoleUI::linkRings[LINK_OTHERS];
+std::atomic<bool> ConsoleUI::linkSoundOpen{false};
+std::atomic<int> ConsoleUI::linkSoundBusy{0};
+int ConsoleUI::linkPads = 0;
+std::chrono::steady_clock::time_point ConsoleUI::linkLabelsEnd;
+GbaLink ConsoleUI::gbaLink;
+uint32_t ConsoleUI::linkFrames[LINK_OTHERS][240 * 160];
+uint32_t ConsoleUI::linkGameKeys[LINK_OTHERS];
+std::atomic<uint32_t> ConsoleUI::linkKeysBlocked[LINK_OTHERS];
 std::string ConsoleUI::ndsPath, ConsoleUI::gbaPath;
 std::string ConsoleUI::basePath, ConsoleUI::curPath, ConsoleUI::defaultFolder, ConsoleUI::lastRom;
 
@@ -449,6 +470,14 @@ void ConsoleUI::initialize(int width, int height, std::string root, std::string 
         Setting("stickPointer", &stickPointer, false, true),
         Setting("defaultFolder", &defaultFolder, true),
         Setting("lastRom", &lastRom, true),
+        Setting("linkP1Tv", &linkP1Tv, false),
+        Setting("linkGamepadPlayer", &linkGamepadPlayer, false),
+        Setting("linkLastGame2", &linkLastGames[0], true),
+        Setting("linkLastGame3", &linkLastGames[1], true),
+        Setting("linkLastGame4", &linkLastGames[2], true),
+        Setting("linkHalfFrames", &linkHalfFrames, false),
+        Setting("linkSound", &linkSound, false),
+        Setting("linkHalfSound", &linkHalfSound, false),
         Setting("keyA", &keyBinds[INPUT_A], false, true),
         Setting("keyB", &keyBinds[INPUT_B], false, true),
         Setting("keySelect", &keyBinds[INPUT_SELECT], false, true),
@@ -546,8 +575,9 @@ void ConsoleUI::initialize(int width, int height, std::string root, std::string 
 }
 
 void ConsoleUI::updateLayout(ScreenLayout *gamepad) {
-    // Check if GBA mode changed
-    if (gbaMode != (core->gbaMode && ScreenLayout::gbaCrop)) {
+    // Check if GBA mode changed; with a link cable, the GBA screen is always cropped, so the TV and GamePad each show
+    // one player's whole screen
+    if (gbaMode != (core->gbaMode && (ScreenLayout::gbaCrop || linkCount))) {
         gbaMode = !gbaMode;
         changed = true;
     }
@@ -845,6 +875,7 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
             }
         }
 
+        updateLinkFrame();
         HB_ADD_US(HB_UI_TEXTURE_US, hbTexture);
         HB_SET(HB_UI_STAGE, 2);
         HB_TIMER(hbDraw);
@@ -1064,6 +1095,9 @@ void ConsoleUI::mainLoop(MenuTouch (*specialTouch)(), ScreenLayout *touchLayout)
 #endif
         // Say how to open the lid on the black screens while it's closed
         if (core->input.getLid() && !gbaMode && !core->gbaMode) drawLidText(touchLayout);
+
+        // Label the linked players' screens on the TV
+        if (linkCount && gbaMode) drawLinkLabels();
 
         // Draw the notice in a pill at the bottom, fading out over its last 300 ms
         std::chrono::duration<float> noticeLeft = noticeEnd - std::chrono::steady_clock::now();
@@ -2486,6 +2520,9 @@ bool ConsoleUI::fileBrowser() {
         else if (pressed & defaultKeys[INPUT_X]) {
             // Open the settings menu
             settingsMenu();
+            // The link cable's settings are in the Console tab
+            applyLinkFrames();
+            applyLinkSound();
         }
         else if (pressed & defaultKeys[INPUT_START]) {
             // Close the file browser
@@ -2576,6 +2613,10 @@ void ConsoleUI::settingsMenu() {
     const std::vector<std::string> rotation = { "None", "Clockwise", "Counter-Clockwise" };
     const std::vector<std::string> rotateOn = { "Both", "TV Only", "GamePad Only" };
     const std::vector<std::string> rotateCamera = { "Off", "Crop", "Black Bars" };
+    const std::vector<std::string> linkFrameChoices = { "All", "Half" };
+    const std::vector<std::string> linkSoundChoices = { "Full Rate", "Half Rate" };
+    const std::vector<std::string> linkPlayers = { "Player 1", "Player 2", "Player 3", "Player 4" };
+    const std::vector<std::string> linkTvSound = { "GamePad Player", "Players on the TV" };
     const std::vector<std::string> arrangement = { "Automatic", "Vertical", "Horizontal", "Single Screen",
         "TV + GamePad (Horizontal)", "TV + GamePad (Vertical)", "Horizontal (TV Only)", "Vertical (TV Only)" };
     const std::vector<std::string> sizing = { "Even", "Enlarge Top", "Enlarge Bottom", "Lean Top", "Lean Bottom" };
@@ -2715,6 +2756,15 @@ void ConsoleUI::settingsMenu() {
             header("GBA Slot");
             add("Accessory", Settings::slot2Device, accessory);
             add("Sunlight", Settings::sunlight, sunlight);
+
+            // The GBA link cable's screens, sound and controls, applied when the settings close; Other Players' Frames
+            // and Sound only change three or four players
+            header("Link Cable");
+            add("GamePad Player", linkGamepadPlayer, linkPlayers);
+            add("GamePad Player on TV", linkP1Tv, toggle);
+            add("TV Sound", linkSound, linkTvSound);
+            add("Other Players' Frames", linkHalfFrames, linkFrameChoices);
+            add("Other Players' Sound", linkHalfSound, linkSoundChoices);
 
             header("Wi-Fi");
             add("Wi-Fi", Settings::wifi, toggle);
@@ -2985,6 +3035,8 @@ void ConsoleUI::memoryMenu() {
     while (!(menu("Memory Use", items, index, "", "", "") & defaultKeys[INPUT_B]));
 }
 
+static const char *linkStateNotice = "Save states are off while the link cable is connected";
+
 static const char *stateWarning = "Saving and "
     "loading states is dangerous and can lead to data loss.\nStates are also not guaranteed to "
     "be compatible across emulator versions.\nPlease rely on in-game saving to keep your progress, "
@@ -3027,6 +3079,10 @@ void ConsoleUI::loadState(const std::string &path) {
 
 void ConsoleUI::quickHotkey(bool restore) {
     // Save or load the quick state without confirming, unless there's none yet or it can't be loaded
+    if (linkCount) {
+        showNotice(linkStateNotice, 2000);
+        return;
+    }
     stopCore();
     showNotice("", 0);
     StateResult result = core->saveStates.checkState();
@@ -3173,6 +3229,10 @@ bool ConsoleUI::saveListed(const std::string &replaced) {
 
 void ConsoleUI::newStateHotkey() {
     // Save a new listed state without opening the list
+    if (linkCount) {
+        showNotice(linkStateNotice, 2000);
+        return;
+    }
     stopCore();
     showNotice("", 0);
     if (warnFirstState()) saveListed();
@@ -3497,10 +3557,20 @@ void ConsoleUI::pauseMenu() {
     add("Resume", 0);
     add("Restart", 1);
     add("File Browser", 2);
+    // A GBA game can have a link cable to up to three more games, shown on the TV while player 1 is on the GamePad, or
+    // on both; save states are left out while it's connected, since loading one into any of the games would break off
+    // what they're doing together
+    bool linkable = core && core->gbaMode && !gbaPath.empty() && !isGbRom(gbaPath);
+    // The cable's settings are in the Console tab of the settings; the last players' games can be linked again at once
+    if (linkable) add(linkCount ? "Disconnect Link Cable" : "Connect Link Cable", 9);
+    if (linkable && !linkCount && lastLinkCount())
+        add(("Reconnect Link Cable (" + std::to_string(lastLinkCount() + 1) + " Players)").c_str(), 10);
     if (romLoaded()) {
-        add("Quick Save", 3);
-        add("Quick Load", 4);
-        add("Save States", 5);
+        if (!linkCount) {
+            add("Quick Save", 3);
+            add("Quick Load", 4);
+            add("Save States", 5);
+        }
         add("Cheats", 6);
     }
 #if defined(PROFILE_EMU) || defined(PROFILE_SAMPLER)
@@ -3579,6 +3649,28 @@ void ConsoleUI::pauseMenu() {
                 // Open the list of cheats, which take effect once the game goes on
                 cheatMenu();
                 break;
+
+            case 9: // Connect or Disconnect Link Cable
+                // Plug in the other players' games and go back to playing, or unplug them, ending their games, after
+                // asking
+                if (linkCount) {
+                    if (!message("Disconnect Link Cable", "Do you want to disconnect the link cable? The other players' "
+                        "games will close, and any of their progress that isn't saved will be lost.", 1))
+                        break;
+                    showBusy("Disconnecting...");
+                    disconnectLink();
+                }
+                else if (!connectLink()) {
+                    break;
+                }
+                startCore();
+                return;
+
+            case 10: // Reconnect Link Cable
+                // Plug in the games the other players had last time and go back to playing
+                if (!connectLink(true)) break;
+                startCore();
+                return;
 
 #if defined(PROFILE_EMU) || defined(PROFILE_SAMPLER)
             case 7: { // 3D Benchmark
@@ -3667,6 +3759,9 @@ void ConsoleUI::pauseMenu() {
         else if (pressed & defaultKeys[INPUT_X]) {
             // Open the settings menu, going to the file browser if syncing saves closed the game
             settingsMenu();
+            // The link cable's settings are in the Console tab
+            applyLinkFrames();
+            applyLinkSound();
             if (!core) {
                 fileBrowser();
                 return;
@@ -4134,6 +4229,9 @@ bool ConsoleUI::createCore() {
     Spi::setLanguage(gameLanguage ? Language(gameLanguage - 1) : systemLanguage());
     Spi::setNickname(nickname.empty() ? getMiiName() : utf8To16(nickname));
 
+    // A new game unplugs the link cable, ending player 2's game
+    disconnectLink();
+
     try {
         // Let a new core reuse ROMs that are already in memory, instead of reading them from file again
         if (core) {
@@ -4263,6 +4361,8 @@ void ConsoleUI::startCore() {
     // Keep buttons pressed in a menu, like the one that closed it, from the game until they're released
     // Those held in the game since before it stopped stay held, like a direction during a quick save
     keysBlocked.store(getInputHeld() & ~(gameKeys | homeKey));
+    for (int i = 0; i < LINK_OTHERS; i++)
+        linkKeysBlocked[i].store(~linkGameKeys[i]);
     running = true;
 
     // Generated code only runs on core 1, and running threads can't be moved between cores, so create
@@ -4302,6 +4402,7 @@ void ConsoleUI::closeCore() {
     // Stop and delete the core before the app exits, so its threads end, its save data is written and its files and
     // sockets are closed; the system can wait forever on what's left running otherwise
     stopCore();
+    disconnectLink();
     delete core;
     core = nullptr;
     Settings::endGame();
@@ -4363,7 +4464,10 @@ void ConsoleUI::runCore() {
 #endif
     bool resize = !core->gbaMode && core->gpu3DRenderer.getScale() != Settings::scale3D();
     while (running) {
-        core->runCore();
+        // With a link cable, all the games run here in turns of a scanline, so they stay in step; frames are paced by
+        // player 1's, which come as often as the others'
+        if (linkCount) gbaLink.runQuantum();
+        else core->runCore();
         if (core->frameEnded.exchange(false)) {
             // A pause can happen mid-scanline. Finish the frame at the old scale, then
             // switch to the new layout while the UI and both 2D engines are idle.
@@ -4398,12 +4502,32 @@ void ConsoleUI::runCore() {
 #endif
         }
     }
+
+    // With a link cable, stop the helper threads and bring every game to the same point, so they're all still while
+    // the emulator is stopped and the UI can look at or change them
+    if (linkCount) gbaLink.settle();
 }
 
 void ConsoleUI::earlyInput() {
     // Give the game the keys as they are right before its frame, instead of after the UI draws, which games mostly
     // read just after; presses go in when they're new and releases whenever, like the UI does it
-    uint32_t held = readInputEarly();
+    // With a link cable, the other players' controllers go to their own games instead, with the same bindings
+    uint32_t others[LINK_OTHERS] = {};
+    uint32_t held = linkCount ? readInputEarlyLinked(others) : readInputEarly();
+    for (int p = 0; p < linkCount; p++) {
+        uint32_t keys = others[p];
+        uint32_t blockedP = linkKeysBlocked[p].load() & keys;
+        linkKeysBlocked[p].store(blockedP);
+        keys &= ~(blockedP | homeKey);
+        uint32_t pressedP = keys & ~linkGameKeys[p];
+        linkGameKeys[p] = keys;
+        for (int i = INPUT_A; i < INPUT_MENU; i++) {
+            if (pressedP & keyBinds[i])
+                linkCores[p]->input.pressKey(i);
+            else if (!(keys & keyBinds[i]))
+                linkCores[p]->input.releaseKey(i);
+        }
+    }
     uint32_t blocked = keysBlocked.load() & held;
     keysBlocked.store(blocked);
     held &= ~(blocked | homeKey);
@@ -4463,6 +4587,314 @@ void ConsoleUI::checkSave() {
         cond.wait_for(lock, std::chrono::seconds(3), [&]{ return !running; });
         core->cartridgeNds.writeSave();
         core->cartridgeGba.writeSave();
+        for (int p = 0; p < linkCount; p++)
+            linkCores[p]->cartridgeGba.writeSave();
         core->spi.writeWfcSettings();
+    }
+}
+
+std::string ConsoleUI::pickLinkRom(int player) {
+    // Choose another player's GBA game, starting in the folder of player 1's, which is offered first; returns the path, or
+    // nothing if cancelled
+    std::string folder = gbaPath.substr(0, gbaPath.rfind('/'));
+    std::string sameName = gbaPath.substr(gbaPath.rfind('/') + 1);
+    sameName = sameName.substr(0, sameName.rfind('.'));
+    int index = 0;
+    while (true) {
+        // List the folder's subfolders and GBA ROMs, with a way up while above the root and player 1's game first
+        std::vector<MenuItem> items;
+        std::vector<std::string> paths;
+        std::vector<bool> folders;
+        auto add = [&](MenuItem item, const std::string &path, bool isFolder) {
+            items.push_back(item);
+            paths.push_back(path);
+            folders.push_back(isFolder);
+        };
+        add(MenuItem("Same Game: " + sameName, "", fileTextures[menuTheme], 64), gbaPath, false);
+        if (folder.size() > basePath.size())
+            add(MenuItem("..", "", folderTextures[menuTheme], 64), folder.substr(0, folder.rfind('/')), true);
+        std::vector<std::pair<std::string, bool>> entries;
+        {
+            std::lock_guard<FileLock> listLock(fileLock());
+            if (DIR *dir = opendir(folder.c_str())) {
+                while (dirent *entry = readdir(dir)) {
+                    std::string name = entry->d_name;
+                    if (name.empty() || name[0] == '.') continue;
+                    struct stat substat;
+                    if (stat((folder + "/" + name).c_str(), &substat)) continue;
+                    bool isFolder = S_ISDIR(substat.st_mode);
+                    bool gba = name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".gba") == 0;
+                    if (isFolder || gba) entries.push_back({ name, isFolder });
+                }
+                closedir(dir);
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+            if (a.second != b.second) return a.second;
+            return strcasecmp(a.first.c_str(), b.first.c_str()) < 0;
+        });
+        for (auto &entry : entries) {
+            std::string name = entry.second ? entry.first : entry.first.substr(0, entry.first.rfind('.'));
+            add(MenuItem(name, "", entry.second ? folderTextures[menuTheme] : fileTextures[menuTheme], 64),
+                folder + "/" + entry.first, entry.second);
+        }
+        if (index >= (int)items.size()) index = 0;
+
+        uint32_t pressed = menu("Player " + std::to_string(player) + "'s Game", items, index);
+        if (pressed & defaultKeys[INPUT_B]) return "";
+        if (!(pressed & defaultKeys[INPUT_A])) continue;
+        if (!folders[index]) return paths[index];
+        folder = paths[index];
+        index = 0;
+    }
+}
+
+int ConsoleUI::lastLinkCount() {
+    // How many other players were linked last time, from their games
+    int count = 0;
+    while (count < LINK_OTHERS && !linkLastGames[count].empty()) count++;
+    return count;
+}
+
+bool ConsoleUI::connectLink(bool reconnect) {
+    // Ask how many players there are and each other player's game, or take the ones from last time, start them and
+    // plug every game into the link cable, returning whether it worked
+    int count;
+    std::string paths[LINK_OTHERS];
+    if (reconnect) {
+        count = lastLinkCount();
+        for (int p = 0; p < count; p++)
+            paths[p] = linkLastGames[p];
+    }
+    else {
+        std::vector<MenuItem> counts = { MenuItem("2 Players"), MenuItem("3 Players"), MenuItem("4 Players") };
+        int countIndex = 0;
+        uint32_t pressed;
+        while (!((pressed = menu("Link Cable", counts, countIndex)) & (defaultKeys[INPUT_A] | defaultKeys[INPUT_B])));
+        if (pressed & defaultKeys[INPUT_B]) return false;
+        count = countIndex + 1;
+        for (int p = 0; p < count; p++) {
+            paths[p] = pickLinkRom(p + 2);
+            if (paths[p].empty()) return false;
+        }
+    }
+    showBusy("Connecting link cable...");
+
+    // The other games start straight in GBA mode, whatever Direct Boot is set to, like player 1's ended up; the cable
+    // only reaches games that are already in GBA mode. Player N is core N - 1, so its save is the ROM's .svN file
+    int directBoot = Settings::directBoot, dsiMode = Settings::dsiMode;
+    Settings::directBoot = 1;
+    Settings::dsiMode = core->dsiMode;
+    Core *created[LINK_OTHERS] = {};
+    std::string error;
+    for (int p = 0; p < count && error.empty(); p++) {
+        std::string who = "Player " + std::to_string(p + 2) + "'s game";
+        Cartridge::cancelLoad.store(false);
+        try {
+            created[p] = new Core("", paths[p], p + 1);
+        }
+        catch (CoreError e) {
+            error = (e == ERROR_MEMORY) ? "There isn't enough free memory to run " + who + "." :
+                (e == ERROR_ROM) ? who + " couldn't be read. Make sure the ROM file is accessible." :
+                who + " couldn't be started.";
+        }
+        if (created[p] && !created[p]->gbaMode) {
+            delete created[p];
+            created[p] = nullptr;
+            error = who + " couldn't be started in GBA mode.";
+        }
+    }
+    Settings::directBoot = directBoot;
+    Settings::dsiMode = dsiMode;
+    if (!error.empty()) {
+        for (int p = 0; p < count; p++)
+            delete created[p];
+        message("Link Cable", error);
+        return false;
+    }
+
+    // Three players take turns of six scanlines, so the CPU cores they're split over wait for each other less often,
+    // still shorter than their shortest transfer; four take turns of four, which leaves room for a turn of slack when
+    // they're split unevenly over three cores (see gba_link.cpp); two keep turns of a scanline, which keeps Normal mode
+    // transfers, only used by two, closest to on time
+    gbaLink.turnLines = (count == 3) ? 4 : (count == 2) ? 6 : 1;
+    gbaLink.threads = 3; // Three or four players run smoothly only spread over all three of the CPU's cores
+    gbaLink.connect(core);
+    // The other games' sound goes to the TV's mix, which is kept out until they're all set up
+    closeLinkSound();
+    for (int p = 0; p < count; p++) {
+        linkCores[p] = created[p];
+        linkCores[p]->gpu.acceptsTiled3D = false;
+        linkCores[p]->spu.linkRing = &linkRings[p];
+        linkGameKeys[p] = 0;
+        gbaLink.connect(linkCores[p]);
+    }
+    linkCount = count;
+    applyLinkFrames();
+    applyLinkSound();
+    linkLabelsEnd = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+    // Remember the games for reconnecting
+    for (int p = 0; p < LINK_OTHERS; p++)
+        linkLastGames[p] = (p < count) ? paths[p] : "";
+    Settings::save();
+    showNotice("Link cable connected: player " + std::to_string(linkGp + 1) + " has the GamePad, " +
+        (linkP1Tv ? "and every player is on the TV" : "and the others are on the TV"), 3000);
+    return true;
+}
+
+void ConsoleUI::applyLinkGamepad() {
+    // Give the GamePad to the player it's set to, or player 1 if there aren't that many
+    linkGp = (linkCount && linkGamepadPlayer >= 0 && linkGamepadPlayer <= linkCount) ? linkGamepadPlayer : 0;
+}
+
+void ConsoleUI::applyLinkFrames() {
+    // With three or four players, drawing every game's screen every frame is the most there is to do, so the other
+    // players' screens can be drawn every other frame; the GamePad player's always draws every frame
+    applyLinkGamepad();
+    bool half = (linkCount > 1) && linkHalfFrames;
+    if (core) core->gpu.minFrameskip = (half && linkGp != 0) ? 1 : 0;
+    for (int p = 0; p < linkCount; p++)
+        linkCores[p]->gpu.minFrameskip = (half && linkGp != p + 1) ? 1 : 0;
+}
+
+void ConsoleUI::closeLinkSound() {
+    // Keep the TV's mix out of the other players' sound, waiting for it to finish if it's reading it now
+    linkSoundOpen.store(false);
+    while (linkSoundBusy.load())
+        std::this_thread::yield();
+}
+
+void ConsoleUI::applyLinkSound() {
+    // The other players' games only make their sound while the TV plays it, which saves time with three or four;
+    // their rings start empty, so the TV doesn't play what was left in them from before. The GamePad player's is always
+    // made, at the full rate, for the GamePad; with three or four, the others' can be made at half the rate, which takes
+    // half the time; two always have it at the full rate
+    closeLinkSound();
+    applyLinkGamepad();
+    bool half = (linkCount > 1) && linkHalfSound;
+    for (int p = 0; p < linkCount; p++) {
+        bool gamepad = (linkGp == p + 1);
+        linkCores[p]->spu.muted = !linkSound && !gamepad;
+        linkCores[p]->spu.halfRate = half && !gamepad;
+        linkRingRate[p] = linkCores[p]->spu.halfRate ? 16384 : 32768;
+        linkRings[p].reset();
+    }
+    linkSoundOpen.store(linkCount && (linkSound || linkGp));
+}
+
+void ConsoleUI::disconnectLink() {
+    // Unplug the cable and close the other players' games, which writes their saves; player 1's game goes on alone
+    if (!linkCount) return;
+    gbaLink.disconnectAll();
+    int count = linkCount;
+    closeLinkSound();
+    linkCount = 0;
+    linkGp = 0;
+    core->gpu.minFrameskip = 0;
+    for (int p = 0; p < count; p++) {
+        delete linkCores[p];
+        linkCores[p] = nullptr;
+        linkGameKeys[p] = 0;
+        if (linkTextures[p]) destroyTexture(linkTextures[p]);
+        linkTextures[p] = nullptr;
+    }
+    relayout();
+}
+
+void ConsoleUI::linkPanelRect(int panel, int panels, float &x, float &y, float &w, float &h) {
+    // One screen fills the layout's place, two go side by side across the TV, and three or four in a grid of two by
+    // two, each fit in its cell at the GBA's shape, with the cells meeting in the middle of the TV; a third of three goes
+    // in the middle of the bottom row
+    if (panels < 2) return;
+    int rows = (panels > 2) ? 2 : 1, col = panel % 2, row = panel / 2;
+    float tvW = float(uiWidth), tvH = float(uiHeight);
+    float cellW = tvW / 2, cellH = tvH / rows;
+    w = std::min(cellW, cellH * 1.5f);
+    h = w / 1.5f;
+    x = (panels == 3 && panel == 2) ? (tvW - w) / 2 : col ? tvW / 2 : tvW / 2 - w;
+    y = (rows == 1) ? (tvH - h) / 2 : row ? tvH / 2 : tvH / 2 - h;
+}
+
+int ConsoleUI::linkPanels() {
+    // Every player but the GamePad's, which is there too if it's set to be
+    return linkCount + (linkP1Tv ? 1 : 0);
+}
+
+int ConsoleUI::linkPanelPlayer(int panel) {
+    // The TV's screens go in the players' order, leaving out the GamePad player's unless it's there too
+    for (int player = 0; player <= linkCount; player++) {
+        if (player == linkGp && !linkP1Tv) continue;
+        if (panel-- == 0) return player;
+    }
+    return 0;
+}
+
+int ConsoleUI::linkPlayerChannel(int player) {
+    // Players 2 to 4 have channels 1 to 3, but the GamePad player has the GamePad, and player 1 then has its channel
+    if (player == linkGp) return -1;
+    return ((player == 0) ? linkGp : player) - 1;
+}
+
+int ConsoleUI::linkPanelSide(int panel, int panels) {
+    // Screens on the left of the TV are the even ones, but one alone and the third of three are in the middle
+    if (panels < 2 || (panels == 3 && panel == 2)) return 0;
+    return (panel % 2) ? 1 : -1;
+}
+
+void ConsoleUI::drawLinkLabels() {
+    // Label each player's screen on the TV for a few seconds after the cable is connected or a controller comes or
+    // goes, fading out over the last 300 ms, and say so on a screen as long as its player has no controller
+    std::chrono::duration<float> left = linkLabelsEnd - std::chrono::steady_clock::now();
+    float alpha = std::max(0.0f, std::min(1.0f, left.count() / 0.3f));
+    int panels = linkPanels();
+    int savedDisplays = drawDisplays;
+    drawDisplays = 1;
+    for (int p = 0; p < panels; p++) {
+        int channel = linkPlayerChannel(linkPanelPlayer(p)), player = linkPanelPlayer(p) + 1;
+        bool missing = (channel >= 0) && !(linkPads & BIT(channel));
+        if (!missing && alpha <= 0) continue;
+        float x = layout.topX, y = layout.topY, w = layout.topWidth, h = layout.topHeight;
+        linkPanelRect(p, panels, x, y, w, h);
+        float a = missing ? 1.0f : alpha;
+
+        // The player's number in a pill in the top corner of the screen
+        std::string tag = "P" + std::to_string(player);
+        float size = SCALE(32), pad = SCALE(12);
+        float tagW = stringWidth(tag) * size / 48 + pad * 2, pillW = std::max(tagW, float(SCALE(52)));
+        drawPill(x + pad, y + pad, pillW, SCALE(52), uint32_t(0xC0 * a) << 24);
+        drawString(tag, x + pad + (pillW - tagW) / 2 + pad, y + pad + SCALE(9), size,
+            (uint32_t(0xFF * a) << 24) | 0xFFFFFF);
+
+        // What to do about a missing controller, in the middle of the screen
+        if (missing) {
+            std::string text = "Connect a controller";
+            float textW = stringWidth(text) * size / 48 + SCALE(48);
+            drawPill(x + (w - textW) / 2, y + (h - SCALE(52)) / 2, textW, SCALE(52), 0xC0000000);
+            drawString(text, x + (w - textW) / 2 + SCALE(24), y + (h - SCALE(52)) / 2 + SCALE(9), size);
+        }
+    }
+    drawDisplays = savedDisplays;
+}
+
+void ConsoleUI::updateLinkFrame() {
+    // Take the other players' newest frames for the TV, at the GBA's size, or drop their screens once the cable is gone
+    for (int p = 0; p < LINK_OTHERS; p++) {
+        if (p >= linkCount) {
+            if (linkTextures[p]) destroyTexture(linkTextures[p]);
+            linkTextures[p] = nullptr;
+            continue;
+        }
+        // getFrame's own ghosting keeps one previous frame for every core, so the other players' screens go without it
+        Core *other = linkCores[p];
+        other->gpu.frontendUpscale = 0;
+        other->gpu.frontendGhosting = true;
+        bool fresh = false;
+        for (int i = 0; i < 4 && other->gpu.getFrame(linkFrames[p], true); i++)
+            fresh = true;
+        if (!fresh && linkTextures[p]) continue;
+        if (!fresh) std::fill(std::begin(linkFrames[p]), std::end(linkFrames[p]), 0xFF000000); // Black until the first
+        if (linkTextures[p]) destroyTexture(linkTextures[p]);
+        linkTextures[p] = createTexture(linkFrames[p], 240, 160);
     }
 }

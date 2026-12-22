@@ -50,6 +50,7 @@
 #include "io/dsi_gpio.h"
 #include "io/dsi_camera.h"
 #include "io/dsi_dsp.h"
+#include "io/gba_link.h"
 #include "io/gba_serial.h"
 #include "io/i2c.h"
 #include "io/input.h"
@@ -129,6 +130,7 @@ enum SchedTask {
     ARM7_VCOUNT_WAKE,
     ENTER_GBA_MODE,
     GBA_SERIAL_DONE,
+    LINK_SYNC,
     MAX_TASKS
 };
 
@@ -244,6 +246,7 @@ public:
     static std::vector<uint8_t> resetRam;
     static uint8_t resetBootFlag; // The MCU's boot flag, which a reset keeps too
     std::atomic<bool> frameEnded{false}; // Set at the end of each frame, for frontends that pace frames themselves
+    bool linkPaused = false; // Set when a core on a GBA link cable reaches the end of its turn, see GbaLink
     EventQueue events;
     std::function<void()> tasks[MAX_TASKS];
     uint32_t globalCycles = 0;
@@ -286,9 +289,10 @@ public:
     void loadState(FILE *file, uint32_t version);
 
     void runCore() {
-        if (interpreter[1].halted & BIT(2)) runAsleep();
+        if (asleep()) runAsleep();
         else (*runFunc)(*this);
     }
+    bool asleep() const { return interpreter[1].halted & BIT(2); }
 #ifdef STATE_DEBUG
     std::string debugSnapshot(const char *reason);
 #endif

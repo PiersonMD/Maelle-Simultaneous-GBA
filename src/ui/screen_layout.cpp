@@ -106,8 +106,9 @@ void ScreenLayout::update(int winWidth, int winHeight, bool gbaMode, bool splitS
     this->winWidth = winWidth;
     this->winHeight = winHeight;
 
-    // Set the screen dimensions based on mode and aspect ratio
-    bool gba = (gbaMode && gbaCrop);
+    // Set the screen dimensions based on mode and aspect ratio; frontends only pass GBA mode for the cropped GBA
+    // screen, which GBA Crop or a link cable shows
+    bool gba = gbaMode;
     int width, height = (gba ? 160 : 192);
     switch (aspectRatio) {
         default: width = (gba ? 240 : 256); break; // Default
