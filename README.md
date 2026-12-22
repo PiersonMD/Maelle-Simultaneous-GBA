@@ -1,68 +1,37 @@
-<p align="center"><img src="icon/icon-wiiu-framed.png" width="256" alt="Maelle icon"></p>
+A version of Maelle with GBA multiplayer compatibility for up to 4 players on one Wii U. Players can play together over the cable, OR play separate games at the same time!
 
-# Maelle
-A DS, DSi and GBA emulator for the Wii U, which also runs Game Boy and Game Boy Color games.
+**Features**
+- Up to 4 GBA games at once: one on the GamePad, the others in splitscreen on the TV or even everyone splitscreen on the tv
+- ANY player can have the GamePad
+- Player labels on the TV, with a notice when a player's controller is disconnected
+- Splitscreen audio: each player's sound comes from their side of the TV, and the GamePad player's sound plays on the GamePad
+- Quick reconnect, which remembers player order and the last played games
+- Multi-core: four players are spread over all three of the Wii U's CPU cores
+- Performance settings for 4 players: halving other players' frames and/or other players' sound
+  
+**Installing**
+1. Download maelle.wuhb below.
+2. Copy it to sd:/wiiu/apps/ on your SD card, replacing any older Maelle. Your settings and saves in sd:/wiiu/apps/maelle/ are kept. Players 2-4 will have saves numbered to ease of use.
 
-It's a Wii U-only fork of [NooDS](https://github.com/Hydr8gon/NooDS) by Hydr8gon, focused on running well on real hardware.
+**How to use**
+1. Start a GBA game, open the pause menu and choose Connect Link Cable.
+2. Pick how many players, then a game for each other player.
 
-<p align="center"><img src="screenshots/pokemon-black.webp" width="640" alt="Pokémon Black running on a TV and the Wii U GamePad, with the Screen Frame setting on"></p>
+- Players 2-4 use Wii Remotes (sideways, or with a Nunchuk). Pro and Classic Controllers might work too (untested). Each controller's light shows its player number.
+- Next time you play, use Reconnect Link Cable to start the same games in one step.
 
-### Highlights
-- **Fast:** a JIT for both CPUs, and 3D drawn by the Wii U's GPU, at up to 4 times the DS's resolution
-- **TV and GamePad:** the top screen on the TV and the bottom one on the GamePad, or both on either, with an optional DSi frame
-  around them whose lights work
-- **Easy to use:** games listed by their titles and icons, menus you can use by touch, HOME for the pause menu,
-  and the right stick as a touch pointer
-- **DSi:** the DSi menu, DSi games and DSiWare, with the cameras, microphone and SD card
-- **Game Boy and GBA:** with rumble, cartridge clocks, solar sensors and motion controls
-- **GBA link cable:** up to three more GBA games in splitscreen on the TV, each played with a Wii Remote, Pro Controller
-  or Classic Controller and linked to the one on the GamePad, for trades, battles and 2-4 player link modes; the TV
-  plays each player's sound from their side of the screen
-- **Online play** through replacement services for Nintendo WFC
-- **Save states** with pictures, **cheats** for DS games, and settings for a single game
-- **Save sync** with a real DSi over your home network
-- **Forwarders,** which start a game from the Wii U menu
+Settings are under Settings → Console → Link Cable.
 
-The [full list of what's new compared to NooDS](https://github.com/michyprima/Maelle/wiki/Compared-to-NooDS) is in the wiki.
+**Tips**
 
-### Getting started
-1. Download `maelle.wuhb` from the [releases](https://github.com/michyprima/Maelle/releases).
-2. Put it in `sd:/wiiu/apps/` on your SD card, and your games anywhere on the card.
-3. Start Maelle from the Wii U menu and choose a game.
+With 4 players, if it runs below 60 fps, set Other Players' Frames to Half, or Skip Frames to 1. Either option should solve it (I prefer Skip Frames 1)
 
-Most DS and GBA games need no setup. DSi mode needs
-[files dumped from a DSi](https://github.com/michyprima/Maelle/wiki/DSi-Mode-and-System-Files).
+Happily tested with Kirby & The Amazing Mirror!
 
-**The [manual](https://github.com/michyprima/Maelle/wiki) explains everything else,** from controls and settings to cheats and
-save sync. It also has [hardware notes](https://github.com/michyprima/Maelle/wiki/Hardware-Notes) for emulator and homebrew
-developers.
+**Known limitations**
 
-### Beta software
-Most games run well, but some may still hang, crash or misbehave, and DSi mode is newer and less tested than DS mode. Try the
-steps in [Troubleshooting](https://github.com/michyprima/Maelle/wiki/Troubleshooting) before reporting a bug. In the report,
-include the game's name, the ROM's hash (SHA-1 or MD5) and which settings you tried.
+- Save states are off while the link cable is active. Players 2-4 still have their own save files
+(.sv2-.sv4, next to player 1's).
+- GBA games only, not Game Boy / Game Boy Color link.
 
-### Building
-Install [devkitPro](https://devkitpro.org/wiki/Getting_Started) and its `wiiu-dev` and `gba-dev` packages, the latter
-for MiGoomba. Clone with `--recursive`, or run `git submodule update --init` after cloning, then run `make -j$(nproc)` in
-the project root directory to start building. `./build-wiiu-debug.sh` builds variants for debugging and measuring.
-
-Maelle Sync, the DSi app, also needs devkitPro's `libnds`, `calico`, `default-arm7`, `dswifi`, `libfat-nds` and
-`ndstool` packages; build it with `make -C savesync/dsi`. `savesync/README.md` describes how it works and how to test it.
-
-### References
-* [GBATEK](https://problemkaputt.de/gbatek.htm) - The main information source for all things DS and GBA
-* [GBATEK Addendum](https://melonds.kuribo64.net/board/thread.php?id=13) - A thread that aims to fill the gaps in GBATEK
-* [melonDS Blog](https://melonds.kuribo64.net) - Contains posts that detail various 3D quirks
-* [DraStic BIOS](https://drive.google.com/file/d/1dl6xgOXc892r43RzkIJKI6nikYIipzoN/view) - Reference for the DS HLE BIOS functions
-* [Cult of GBA BIOS](https://github.com/Cult-of-GBA/BIOS) - Reference for the GBA HLE BIOS functions
-* [melonDS](https://github.com/melonDS-emu/melonDS) - The base for the DSi DSP's high-level programs and the emulated access point
-* [Teakra](https://github.com/wwylele/teakra) - Runs DSP programs that aren't reimplemented
-* [FAAD2](https://github.com/knik0/faad2) - Decodes AAC audio for the DSP
-
-### License
-Maelle is licensed under the GPL version 3, like NooDS.
-
----
-
-*Dedicato alla mia nipotina*
+Based on michyprima's Maelle, itself based on Hydr8gon's NooDS.
