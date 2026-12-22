@@ -1,5 +1,11 @@
 A version of Maelle with GBA multiplayer compatibility for up to 4 players on one Wii U. Players can play together over the cable, OR play separate games at the same time!
 
+<img width="337" height="257" alt="1797906845101" src="https://github.com/user-attachments/assets/ecba4b0d-40d9-4380-abaa-d438ee52819e" />
+
+
+
+
+
 **Features**
 - Up to 4 GBA games at once: one on the GamePad, the others in splitscreen on the TV or even everyone splitscreen on the tv
 - ANY player can have the GamePad
