@@ -39,6 +39,7 @@ std::atomic<bool> Cartridge::ramFallback{false};
 Cartridge::KeptRom Cartridge::keptRoms[2];
 std::string Cartridge::launchSavePath;
 int Cartridge::launchSaveSize = -1;
+int Cartridge::saveId = -1;
 const uint8_t *CartridgeGba::gbEmulator = nullptr;
 size_t CartridgeGba::gbEmulatorSize = 0;
 
@@ -93,7 +94,8 @@ Cartridge::~Cartridge() {
 bool Cartridge::setRom(std::string romPath, int romFd, int saveFd, int stateFd, int cheatFd) {
     // Derive file names with extensions based on instance ID
     std::string basePath = romPath.substr(0, romPath.rfind('.'));
-    std::string savePath = basePath + (core->id ? (".sv" + std::to_string(core->id + 1)) : ".sav");
+    int saveId = (Cartridge::saveId >= 0) ? Cartridge::saveId : core->id;
+    std::string savePath = basePath + (saveId ? (".sv" + std::to_string(saveId + 1)) : ".sav");
     std::string statePath = basePath + (core->id ? (".no" + std::to_string(core->id + 1)) : ".noo");
     std::string cheatPath = basePath + ".cht";
 

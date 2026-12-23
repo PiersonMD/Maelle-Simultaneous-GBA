@@ -1367,7 +1367,7 @@ uint32_t extToVpad(uint32_t hold, bool pro) {
 
 uint32_t wiimoteToVpad(const KPADStatus &status) {
     // Convert a Wii Remote's buttons to GamePad buttons, so key binds apply to it too
-    // Alone it's held sideways like a GBA, with the d-pad on the left: 2 and 1 are A and B, A and B are R and L
+    // Alone it's held sideways like a GBA, with the d-pad on the left: 2 and 1 are A and B, A and B are L and R
     // With a Nunchuk it's held upright: the stick also steers, A and B are A and B, Z and C are L and R, 1 and 2 are
     // X and Y
     uint32_t hold = status.hold, result = 0;
@@ -1398,7 +1398,7 @@ uint32_t wiimoteToVpad(const KPADStatus &status) {
     else {
         static const uint32_t buttons[][2] = {
             { WPAD_BUTTON_2, VPAD_BUTTON_A }, { WPAD_BUTTON_1, VPAD_BUTTON_B },
-            { WPAD_BUTTON_A, VPAD_BUTTON_R }, { WPAD_BUTTON_B, VPAD_BUTTON_L },
+            { WPAD_BUTTON_A, VPAD_BUTTON_L }, { WPAD_BUTTON_B, VPAD_BUTTON_R },
             { WPAD_BUTTON_UP, VPAD_BUTTON_LEFT }, { WPAD_BUTTON_DOWN, VPAD_BUTTON_RIGHT },
             { WPAD_BUTTON_LEFT, VPAD_BUTTON_DOWN }, { WPAD_BUTTON_RIGHT, VPAD_BUTTON_UP }
         };
@@ -1482,6 +1482,35 @@ static void readPads() {
     }
 }
 
+static void seatLinkPads() {
+    // Give the other players' seats controllers in the order they come, whichever channels the system puts them on:
+    // when the cable is connected the ones already on go to seats 0 up in channel order, and later ones take the first
+    // seat without one; a seat keeps its controller's channel while it's gone, so it gets its seat back when it comes
+    // back, unless every seat is taken, when another can take over the first seat whose controller is gone; any left
+    // over go with the GamePad player
+    static int lastCount = 0;
+    int count = ConsoleUI::linkCount;
+    int seat[ConsoleUI::LINK_OTHERS];
+    int packed = ConsoleUI::linkSeats.load();
+    for (int s = 0; s < ConsoleUI::LINK_OTHERS; s++)
+        seat[s] = (count != lastCount || s >= count) ? -1 : ((packed >> (s * 4)) & 0xF) - 1;
+    lastCount = count;
+    for (int c = 0; c < 4 && count; c++) {
+        if (!pads.extConnected[c]) continue;
+        int s = 0;
+        while (s < count && seat[s] != c) s++;
+        if (s < count) continue;
+        for (s = 0; s < count && seat[s] >= 0; s++);
+        if (s == count)
+            for (s = 0; s < count && pads.extConnected[seat[s]]; s++);
+        if (s < count) seat[s] = c;
+    }
+    packed = 0;
+    for (int s = 0; s < ConsoleUI::LINK_OTHERS; s++)
+        packed |= (seat[s] + 1) << (s * 4);
+    ConsoleUI::linkSeats.store(packed);
+}
+
 uint32_t ConsoleUI::readInputEarly() {
     // Read the controllers for the emulator thread, returning the mappable keys held
     std::lock_guard<std::mutex> guard(padsMutex);
@@ -1496,21 +1525,24 @@ uint32_t ConsoleUI::readInputEarly() {
 uint32_t ConsoleUI::readInputEarlyLinked(uint32_t *others) {
     // Read the controllers for the emulator thread with a link cable, returning player 1's keys held and giving the
     // other players' in others: player 1 keeps the GamePad, and players 2 to 4 have the Wii Remotes, Pro Controllers
-    // and Classic Controllers on channels 1 to 3, so each keeps its player when another comes or goes; a player whose
-    // controller is gone holds nothing, and controllers past the last player's channel stay player 1's
+    // and Classic Controllers in seats 0 to 2 (see seatLinkPads), so each keeps its player when another comes or
+    // goes; a player whose controller is gone holds nothing, and controllers without a seat are player 1's
     std::lock_guard<std::mutex> guard(padsMutex);
     readPads();
+    seatLinkPads();
     padsFresh = true;
     uint32_t held = pads.vpad.hold;
     int mask = 0;
     for (int i = 0; i < LINK_OTHERS; i++)
         others[i] = 0;
     for (int i = 0; i < 4; i++) {
-        if (i >= linkCount) {
+        int s = 0;
+        while (s < linkCount && linkSeatChannel(s) != i) s++;
+        if (s == linkCount) {
             held |= pads.extHeld[i];
         }
         else if (pads.extConnected[i]) {
-            others[i] = pads.extHeld[i] & 0x7FFFFFFF;
+            others[s] = pads.extHeld[i] & 0x7FFFFFFF;
             mask |= BIT(i);
         }
     }
@@ -1522,10 +1554,10 @@ uint32_t ConsoleUI::readInputEarlyLinked(uint32_t *others) {
 }
 
 static void updateLinkPads() {
-    // Light each controller's player LED for the player it is while linked, 2 to 4 for channels 1 to 3, or 1 for the
-    // GamePad player's channel when another player has the GamePad, and the GamePad player's for any after the last
-    // player's, which go with the GamePad, or for its channel otherwise; the system lights its own when one connects,
-    // so this waits half a second after, and tries again next frame if the controller was busy
+    // Light each controller's player LED for the player it is while linked, 2 to 4 for seats 0 to 2, or 1 for the
+    // GamePad player's seat when another player has the GamePad, and the GamePad player's for any without a seat,
+    // which go with the GamePad, or for its channel otherwise; the system lights its own when one connects, so this
+    // waits half a second after, and tries again next frame if the controller was busy
     static uint8_t lit[4];
     static int connectedFrames[4];
     static int lastPlayers = 0;
@@ -1540,14 +1572,20 @@ static void updateLinkPads() {
             connectedFrames[i]++;
             continue;
         }
-        int gp = ConsoleUI::linkGp, player = (i + 1 == gp) ? 0 : i + 1;
-        uint8_t want = count ? ((i < count) ? (WPAD_LED_ONE << player) : (WPAD_LED_ONE << gp)) : (WPAD_LED_ONE << i);
+        int seat = 0;
+        while (seat < count && ConsoleUI::linkSeatChannel(seat) != i) seat++;
+        int gp = ConsoleUI::linkGp, player = (seat + 1 == gp) ? 0 : seat + 1;
+        uint8_t want = count ? ((seat < count) ? (WPAD_LED_ONE << player) : (WPAD_LED_ONE << gp)) : (WPAD_LED_ONE << i);
         if (lit[i] != want && WPADControlLed((WPADChan)i, (WPADLed)want, nullptr) == WPAD_ERROR_NONE)
             lit[i] = want;
     }
 
     // Show the players' labels on the TV again when a player's controller comes or goes
-    int players = count ? (pads & (BIT(count) - 1)) : 0;
+    int players = 0;
+    for (int s = 0; s < count; s++) {
+        int channel = ConsoleUI::linkSeatChannel(s);
+        if (channel >= 0 && (pads & BIT(channel))) players |= BIT(s);
+    }
     if (count && players != lastPlayers)
         ConsoleUI::linkLabelsEnd = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     lastPlayers = players;
@@ -1561,7 +1599,10 @@ void scanInput() {
     VPADReadError vpadError;
     {
         std::lock_guard<std::mutex> guard(padsMutex);
-        if (!padsFresh) readPads();
+        if (!padsFresh) {
+            readPads();
+            seatLinkPads();
+        }
         padsFresh = false;
         vpad = pads.vpad;
         vpadError = pads.vpadError;

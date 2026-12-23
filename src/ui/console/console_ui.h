@@ -139,13 +139,18 @@ public:
     static int linkPads;
     static std::chrono::steady_clock::time_point linkLabelsEnd;
 
+    // The controller channel each other player's seat has while linked, 4 bits a seat for seats 0 to 2, each the
+    // channel + 1 or 0 for none; seat N is player N + 1's, unless that player has the GamePad (see linkPlayerChannel)
+    static std::atomic<int> linkSeats;
+    static int linkSeatChannel(int seat) { return ((linkSeats.load() >> (seat * 4)) & 0xF) - 1; }
+
     // Where screen panel of panels goes on the TV while linked, given where one alone would go, and which side of the
     // TV it's on: -1 for the left, 0 for the middle and 1 for the right
     static void linkPanelRect(int panel, int panels, float &x, float &y, float &w, float &h);
     static int linkPanelSide(int panel, int panels);
 
     // How many screens the TV shows while linked, whose each is (0 for player 1), and the controller channel a player
-    // has, or -1 for the GamePad's
+    // has, or -1 for the GamePad's and -2 for a player without a controller
     static int linkPanels();
     static int linkPanelPlayer(int panel);
     static int linkPlayerChannel(int player);

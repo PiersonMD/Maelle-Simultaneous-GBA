@@ -55,6 +55,10 @@ public:
     // Set the save size a ROM gets when it's next loaded, which resizes its save file for good; -1 for none
     static void setLaunchSave(std::string path, int size) { launchSavePath = path; launchSaveSize = size; }
 
+    // Set which instance's save file the next ROM loaded uses, 0 for the ROM's .sav or N for its .svN+1, instead of
+    // the one of the core it's loaded into; -1 for that core's
+    static void setSaveId(int id) { saveId = id; }
+
     // Free ROMs kept from a previous core, unless they're the ones about to be loaded
     static void dropKeptRoms(std::string ndsPath, std::string gbaPath);
 
@@ -117,6 +121,7 @@ private:
     static KeptRom keptRoms[2];
     static std::string launchSavePath;
     static int launchSaveSize;
+    static int saveId;
     static void freeKeptRom(KeptRom &kept);
 
     // Large chunks of a ROM file kept in memory, so that small streamed reads don't each go to the file

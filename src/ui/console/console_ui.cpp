@@ -117,6 +117,7 @@ SampleRing ConsoleUI::linkRings[LINK_OTHERS];
 std::atomic<bool> ConsoleUI::linkSoundOpen{false};
 std::atomic<int> ConsoleUI::linkSoundBusy{0};
 int ConsoleUI::linkPads = 0;
+std::atomic<int> ConsoleUI::linkSeats{0};
 std::chrono::steady_clock::time_point ConsoleUI::linkLabelsEnd;
 GbaLink ConsoleUI::gbaLink;
 uint32_t ConsoleUI::linkFrames[LINK_OTHERS][240 * 160];
@@ -4681,7 +4682,8 @@ bool ConsoleUI::connectLink(bool reconnect) {
     showBusy("Connecting link cable...");
 
     // The other games start straight in GBA mode, whatever Direct Boot is set to, like player 1's ended up; the cable
-    // only reaches games that are already in GBA mode. Player N is core N - 1, so its save is the ROM's .svN file
+    // only reaches games that are already in GBA mode. Each player's game uses its normal save, the same as when it's
+    // played alone, unless an earlier player has the same ROM, when player N's uses the ROM's .svN file instead
     int directBoot = Settings::directBoot, dsiMode = Settings::dsiMode;
     Settings::directBoot = 1;
     Settings::dsiMode = core->dsiMode;
@@ -4690,6 +4692,10 @@ bool ConsoleUI::connectLink(bool reconnect) {
     for (int p = 0; p < count && error.empty(); p++) {
         std::string who = "Player " + std::to_string(p + 2) + "'s game";
         Cartridge::cancelLoad.store(false);
+        bool shared = !strcasecmp(paths[p].c_str(), gbaPath.c_str());
+        for (int q = 0; q < p; q++)
+            shared |= !strcasecmp(paths[p].c_str(), paths[q].c_str());
+        Cartridge::setSaveId(shared ? p + 1 : 0);
         try {
             created[p] = new Core("", paths[p], p + 1);
         }
@@ -4704,6 +4710,7 @@ bool ConsoleUI::connectLink(bool reconnect) {
             error = who + " couldn't be started in GBA mode.";
         }
     }
+    Cartridge::setSaveId(-1);
     Settings::directBoot = directBoot;
     Settings::dsiMode = dsiMode;
     if (!error.empty()) {
@@ -4729,6 +4736,7 @@ bool ConsoleUI::connectLink(bool reconnect) {
         linkGameKeys[p] = 0;
         gbaLink.connect(linkCores[p]);
     }
+    linkSeats.store(0); // The controllers already on are handed out from the first seat (see seatLinkPads)
     linkCount = count;
     applyLinkFrames();
     applyLinkSound();
@@ -4831,9 +4839,11 @@ int ConsoleUI::linkPanelPlayer(int panel) {
 }
 
 int ConsoleUI::linkPlayerChannel(int player) {
-    // Players 2 to 4 have channels 1 to 3, but the GamePad player has the GamePad, and player 1 then has its channel
+    // Players 2 to 4 have seats 0 to 2's controllers, but the GamePad player has the GamePad, and player 1 then has
+    // its seat's
     if (player == linkGp) return -1;
-    return ((player == 0) ? linkGp : player) - 1;
+    int channel = linkSeatChannel(((player == 0) ? linkGp : player) - 1);
+    return (channel >= 0) ? channel : -2;
 }
 
 int ConsoleUI::linkPanelSide(int panel, int panels) {
@@ -4852,7 +4862,7 @@ void ConsoleUI::drawLinkLabels() {
     drawDisplays = 1;
     for (int p = 0; p < panels; p++) {
         int channel = linkPlayerChannel(linkPanelPlayer(p)), player = linkPanelPlayer(p) + 1;
-        bool missing = (channel >= 0) && !(linkPads & BIT(channel));
+        bool missing = (channel == -2) || (channel >= 0 && !(linkPads & BIT(channel)));
         if (!missing && alpha <= 0) continue;
         float x = layout.topX, y = layout.topY, w = layout.topWidth, h = layout.topHeight;
         linkPanelRect(p, panels, x, y, w, h);
