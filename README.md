@@ -23,7 +23,7 @@ A version of Maelle with GBA multiplayer compatibility for up to 4 players on on
 1. Start a GBA game, open the pause menu and choose Connect Link Cable.
 2. Pick how many players, then a game for each other player.
 
-- Players 2-4 use Wii Remotes (sideways, or with a Nunchuk). Pro and Classic Controllers might work too (untested). Each controller's light shows its player number.
+- Players 2-4 use Wii Remotes (sideways, or with a Nunchuk) or GameCube controllers in a USB adapter. Pro and Classic Controllers might work too (untested). Each Wii Remote's light shows its player number, and a GameCube controller plays as its port's number (port 2 is player 2, and so on). On a GameCube controller, Z is Select, and Start + Z opens the pause menu.
 - Next time you play, use Reconnect Link Cable to start the same games in one step.
 
 Settings are under Settings → Console → Link Cable.
@@ -36,8 +36,8 @@ Happily tested with Kirby & The Amazing Mirror!
 
 **Known limitations**
 
-- Save states are off while the link cable is active. Players 2-4 still have their own save files
-(.sv2-.sv4, next to player 1's).
+- Save states are off while the link cable is active.
+- Each player uses their game's normal save, the same one as when playing alone. When two players pick the same game file, player 2-4 gets a separate save (.sv2-.sv4) so nobody's progress is overwritten. For games with only one save, like Pokémon, keep a copy of the game file for each player (e.g. "Pokemon FireRed P2.gba").
 - GBA games only, not Game Boy / Game Boy Color link.
 
 Based on michyprima's Maelle, itself based on Hydr8gon's NooDS.
