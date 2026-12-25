@@ -137,6 +137,7 @@ public:
     // The channels with a controller on them, which give players 2 to 4 their keys while linked, and until when the
     // players' labels show on the TV
     static int linkPads;
+    static int linkGcPads; // The GameCube adapter's ports with a controller, port N being player N's
     static std::chrono::steady_clock::time_point linkLabelsEnd;
 
     // The controller channel each other player's seat has while linked, 4 bits a seat for seats 0 to 2, each the

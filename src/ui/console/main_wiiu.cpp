@@ -66,6 +66,7 @@
 #include <mutex>
 
 #include "console_ui.h"
+#include "gc_adapter.h"
 #include "gpu3d_wiiu.h"
 #include "../core/settings.h"
 #include "../core/worker_thread.h"
@@ -102,6 +103,7 @@ VPADStatus vpad;
 VPADTouchData touch;
 int gamepadBattery = -1; // The GamePad's battery byte from its last read, or -1 while it's not connected
 uint32_t extHeld[4];
+uint32_t gcHeld[GcAdapter::PORTS]; // The GameCube controllers' buttons, as the GamePad's
 float extStick[4][2]; // Right stick positions of the other controllers
 KPADStatus kpad[4]; // The other controllers' last reads, for the system keyboard
 bool kpadRead[4]; // Whether each controller was read this frame
@@ -1423,6 +1425,8 @@ struct Pads {
     float extStick[4][2];
     KPADStatus kpad[4];
     bool kpadRead[4];
+    uint32_t gcHeld[GcAdapter::PORTS]; // Each GameCube controller's buttons as the GamePad's
+    bool gcConnected[GcAdapter::PORTS];
 };
 static Pads pads;
 static bool padsFresh = false;
@@ -1480,6 +1484,8 @@ static void readPads() {
         if (status.extensionType != WPAD_EXT_PRO_CONTROLLER && (status.hold & WPAD_BUTTON_HOME))
             pads.extHeld[i] |= VPAD_BUTTON_HOME;
     }
+    for (int i = 0; i < GcAdapter::PORTS; i++)
+        pads.gcHeld[i] = GcAdapter::buttons(i, pads.gcConnected[i]);
 }
 
 static void seatLinkPads() {
@@ -1488,21 +1494,27 @@ static void seatLinkPads() {
     // seat without one; a seat keeps its controller's channel while it's gone, so it gets its seat back when it comes
     // back, unless every seat is taken, when another can take over the first seat whose controller is gone; any left
     // over go with the GamePad player
+    // A seat whose player has a GameCube controller in that player's port is the GameCube controller's, so a Wii
+    // Remote there moves to another seat, or goes with the GamePad player if there's none
     static int lastCount = 0;
     int count = ConsoleUI::linkCount;
     int seat[ConsoleUI::LINK_OTHERS];
+    bool taken[ConsoleUI::LINK_OTHERS];
     int packed = ConsoleUI::linkSeats.load();
-    for (int s = 0; s < ConsoleUI::LINK_OTHERS; s++)
-        seat[s] = (count != lastCount || s >= count) ? -1 : ((packed >> (s * 4)) & 0xF) - 1;
+    for (int s = 0; s < ConsoleUI::LINK_OTHERS; s++) {
+        int player = (s + 1 == ConsoleUI::linkGp) ? 0 : s + 1;
+        taken[s] = s < count && pads.gcConnected[player];
+        seat[s] = (count != lastCount || s >= count || taken[s]) ? -1 : ((packed >> (s * 4)) & 0xF) - 1;
+    }
     lastCount = count;
     for (int c = 0; c < 4 && count; c++) {
         if (!pads.extConnected[c]) continue;
         int s = 0;
         while (s < count && seat[s] != c) s++;
         if (s < count) continue;
-        for (s = 0; s < count && seat[s] >= 0; s++);
+        for (s = 0; s < count && (seat[s] >= 0 || taken[s]); s++);
         if (s == count)
-            for (s = 0; s < count && pads.extConnected[seat[s]]; s++);
+            for (s = 0; s < count && (taken[s] || pads.extConnected[seat[s]]); s++);
         if (s < count) seat[s] = c;
     }
     packed = 0;
@@ -1519,6 +1531,8 @@ uint32_t ConsoleUI::readInputEarly() {
     uint32_t held = pads.vpad.hold;
     for (int i = 0; i < 4; i++)
         held |= pads.extHeld[i];
+    for (int i = 0; i < GcAdapter::PORTS; i++)
+        held |= pads.gcHeld[i];
     return held & 0x7FFFFFFF;
 }
 
@@ -1549,7 +1563,20 @@ uint32_t ConsoleUI::readInputEarlyLinked(uint32_t *others) {
 
     // When another player has the GamePad, the GamePad's keys go to that player's game and its controller to player 1's
     if (linkGp) std::swap(held, others[linkGp - 1]);
-    linkChannels.store(mask);
+
+    // GameCube controllers play as their port's player whoever has the GamePad, and ports past the last player's go
+    // with player 1's controls
+    int gcMask = 0;
+    for (int p = 0; p < GcAdapter::PORTS; p++) {
+        if (!pads.gcConnected[p]) continue;
+        if (p == 0 || p > linkCount) {
+            held |= pads.gcHeld[p];
+            continue;
+        }
+        others[p - 1] |= pads.gcHeld[p] & 0x7FFFFFFF;
+        gcMask |= BIT(p);
+    }
+    linkChannels.store(mask | (gcMask << 4));
     return held & 0x7FFFFFFF;
 }
 
@@ -1581,7 +1608,7 @@ static void updateLinkPads() {
     }
 
     // Show the players' labels on the TV again when a player's controller comes or goes
-    int players = 0;
+    int players = count ? (ConsoleUI::linkGcPads << 4) : 0;
     for (int s = 0; s < count; s++) {
         int channel = ConsoleUI::linkSeatChannel(s);
         if (channel >= 0 && (pads & BIT(channel))) players |= BIT(s);
@@ -1595,6 +1622,7 @@ void scanInput() {
     // Scan for input once per frame
     if (scanned) return;
     scanned = true;
+    GcAdapter::update();
     // Take the emulator thread's read if there's a new one, or read the controllers here
     VPADReadError vpadError;
     {
@@ -1611,10 +1639,14 @@ void scanInput() {
         memcpy(extStick, pads.extStick, sizeof(extStick));
         memcpy(kpad, pads.kpad, sizeof(kpad));
         memcpy(kpadRead, pads.kpadRead, sizeof(kpadRead));
-        int connected = 0;
+        int connected = 0, gc = 0;
         for (int i = 0; i < 4; i++)
             connected |= pads.extConnected[i] ? BIT(i) : 0;
+        for (int i = 0; i < GcAdapter::PORTS; i++)
+            gc |= pads.gcConnected[i] ? BIT(i) : 0;
         ConsoleUI::linkPads = connected;
+        ConsoleUI::linkGcPads = gc;
+        memcpy(gcHeld, pads.gcHeld, sizeof(gcHeld));
     }
     updateLinkPads();
 #ifdef DRC_DEBUG
@@ -1669,6 +1701,8 @@ uint32_t ConsoleUI::getInputHeld() {
     uint32_t held = vpad.hold;
     for (int i = 0; i < 4; i++)
         held |= (others & BIT(i)) ? (extHeld[i] & VPAD_BUTTON_HOME) : extHeld[i];
+    for (int i = 0; i < GcAdapter::PORTS; i++)
+        held |= (others & BIT(4 + i)) ? (gcHeld[i] & VPAD_BUTTON_HOME) : gcHeld[i];
     return held & 0x7FFFFFFF;
 }
 
@@ -2263,6 +2297,7 @@ int runUi(int, void *) {
     drcStartMode = drcBufferMode = GX2GetSystemDRCMode();
     KPADInit();
     WPADEnableURCC(TRUE);
+    GcAdapter::start();
     WHBMountSdCard();
     gpLayout.gamepad = true;
     gpLayout.update(854, 480, false);
@@ -2459,6 +2494,7 @@ int runUi(int, void *) {
     appClosing = true;
     if (vsyncThread) OSJoinThread(vsyncThread, nullptr);
     if (hangThread) OSJoinThread(hangThread, nullptr);
+    GcAdapter::stop();
     KPADShutdown();
     return 0;
 }

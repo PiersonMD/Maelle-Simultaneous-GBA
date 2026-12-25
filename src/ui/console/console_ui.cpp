@@ -117,6 +117,7 @@ SampleRing ConsoleUI::linkRings[LINK_OTHERS];
 std::atomic<bool> ConsoleUI::linkSoundOpen{false};
 std::atomic<int> ConsoleUI::linkSoundBusy{0};
 int ConsoleUI::linkPads = 0;
+int ConsoleUI::linkGcPads = 0;
 std::atomic<int> ConsoleUI::linkSeats{0};
 std::chrono::steady_clock::time_point ConsoleUI::linkLabelsEnd;
 GbaLink ConsoleUI::gbaLink;
@@ -4862,7 +4863,8 @@ void ConsoleUI::drawLinkLabels() {
     drawDisplays = 1;
     for (int p = 0; p < panels; p++) {
         int channel = linkPlayerChannel(linkPanelPlayer(p)), player = linkPanelPlayer(p) + 1;
-        bool missing = (channel == -2) || (channel >= 0 && !(linkPads & BIT(channel)));
+        bool missing = !(linkGcPads & BIT(player - 1)) &&
+            ((channel == -2) || (channel >= 0 && !(linkPads & BIT(channel))));
         if (!missing && alpha <= 0) continue;
         float x = layout.topX, y = layout.topY, w = layout.topWidth, h = layout.topHeight;
         linkPanelRect(p, panels, x, y, w, h);
